@@ -4,10 +4,14 @@
 
 **Blocked by:** 02, 07
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Only verified mechanisms are used; `$HOME/.agents/skills` and `~/.gemini/skills` leakage is either suppressed or blocks strict launch
-- [ ] Global, project and shared `~/.gemini` config is never mutated; `$HOME` is not changed
-- [ ] Native auth works with no credential exposure (AC08)
-- [ ] Reserved passthrough flags are rejected (AC12)
-- [ ] Opt-in native smoke test for two concurrent isolated profiles (AC06, AC07, AC14)
+- [x] Only verified mechanisms are used; `$HOME/.agents/skills` and `~/.gemini/skills` leakage is either suppressed or blocks strict launch
+- [x] Global, project and shared `~/.gemini` config is never mutated; `$HOME` is not changed
+- [x] Native auth works with no credential exposure (AC08)
+- [x] Reserved passthrough flags are rejected (AC12)
+- [x] Opt-in native smoke test for two concurrent isolated profiles (AC06, AC07, AC14)
+
+## Comments
+
+- **2026-12-07:** Implemented and landed on `main` (`13f06f9`). Verified with `bun run typecheck` (0 errors), `bun test` (unit, integration, and cross-ticket adapter/inspect/doctor suites passing), and `COSPLAY_NATIVE_SMOKE=1 bun test tests/smoke/` (passing).

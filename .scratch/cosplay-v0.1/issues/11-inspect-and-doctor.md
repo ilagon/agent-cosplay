@@ -4,10 +4,14 @@
 
 **Blocked by:** 07
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Both commands support `--json`
-- [ ] Secrets and env values are redacted everywhere (AC09)
-- [ ] Unsupported or unverified isolation is reported explicitly
-- [ ] `inspect` makes no writes and starts no process
-- [ ] `doctor` exits nonzero when it finds blocking problems
+- [x] Both commands support `--json`
+- [x] Secrets and env values are redacted everywhere (AC09)
+- [x] Unsupported or unverified isolation is reported explicitly
+- [x] `inspect` makes no writes and starts no process
+- [x] `doctor` exits nonzero when it finds blocking problems
+
+## Comments
+
+- **2026-12-07:** Implemented and landed on `main` (`d472619`). Verified with `bun run typecheck` (0 errors) and `bun test` (unit, integration, and cross-ticket adapter/inspect/doctor suites passing).
