@@ -4,11 +4,15 @@
 
 **Blocked by:** 15
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Import is non-destructive: `~/.agents/skills` and `.skill-lock.json` are byte-identical afterwards
-- [ ] Lock-file sources map to package IDs (e.g. `mattpocock/skills`); missing or unreadable lock file falls back to `local` with a warning, not a failure
-- [ ] Re-running import is idempotent: already-registered skills with matching digests are skipped
-- [ ] Removal report lists each imported folder and its registry ID; `--json` supported
-- [ ] Global skills from `cosplay.yaml` appear in every profile's resolved set and in `inspect` with their origin; a missing global skill fails like any missing skill (AC04)
-- [ ] Native global skill folders remain unmanaged skills: `doctor`/`inspect` report them and strict mode treats them as leaks
+- [x] Import is non-destructive: `~/.agents/skills` and `.skill-lock.json` are byte-identical afterwards
+- [x] Lock-file sources map to package IDs (e.g. `mattpocock/skills`); missing or unreadable lock file falls back to `local` with a warning, not a failure
+- [x] Re-running import is idempotent: already-registered skills with matching digests are skipped
+- [x] Removal report lists each imported folder and its registry ID; `--json` supported
+- [x] Global skills from `cosplay.yaml` appear in every profile's resolved set and in `inspect` with their origin; a missing global skill fails like any missing skill (AC04)
+- [x] Native global skill folders remain unmanaged skills: `doctor`/`inspect` report them and strict mode treats them as leaks
+
+## Comments
+
+- **2026-12-08:** Implemented `importGlobalSkills` in `src/skills/import-global.ts`, wired `cosplay skill import --global [--json]` with removal reporting in `src/commands/skill.ts`, updated `README.md`, and verified global skills resolution (`cosplay.yaml` `skills:`) plus post-import unmanaged skill reporting and strict-mode leak suppression across `resolveProfileSkills`, `inspectSession`, `runDoctor`, `AntigravityAdapter`, and `ClaudeCodeAdapter`. Verified with `tests/unit/global-import-and-skills.test.ts` (5 pass), `tests/integration/cli-global-import-and-skills.test.ts` (4 pass), `bun run typecheck` (0 errors), and the full `bun test` suite (224 pass, 3 opt-in native smoke tests skipped, 0 fail).
