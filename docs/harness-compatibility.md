@@ -159,7 +159,7 @@ Measured via filesystem `mtime` snapshots across `~/.gemini`, `~/.gemini/config`
 | Version | Claude Code 2.1.332 (`~/.local/bin/claude`). It auto-updated to 2.1.337 during the Orca run; results identical |
 | Platform | macOS, Darwin 27.0.0, arm64 |
 | Auth | Existing claude.ai OAuth login (`apiKeySource: none`), shared, no new login, no credentials read |
-| Reproduce | `spikes/01-claude-code/run.sh` (print mode, about 10 Haiku prompts, cleans up). Orca check: `spikes/01-claude-code/orca-launch.sh` |
+| Reproduce | `spikes/01-claude-code/run.sh` (print mode, about 10 Haiku prompts, cleans up). Orca check: `spikes/01-claude-code/orca-launch.sh`. Compiled binary concurrent smoke test: `COSPLAY_NATIVE_SMOKE=1 bun test tests/smoke/compiled-claude-native.test.ts` (verified `2026-12-08` on macOS `arm64`: end-to-end `init`, `profile create`, `skill import`, `skill enable`, `project add`, and concurrent `run` + `as` sessions via `bun build --compile` executable with zero cross-profile leakage and zero `~/.claude` or Git repo mutation). |
 
 ### Evidence method
 
