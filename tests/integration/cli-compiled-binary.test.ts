@@ -168,7 +168,7 @@ describe("compiled cosplay binary quickstart and concurrent sessions", () => {
     await mkdir(join(homeDir, ".claude", "skills", "ambient-leaked-skill"), { recursive: true });
     await writeFile(
       join(homeDir, ".claude", "skills", "ambient-leaked-skill", "SKILL.md"),
-      "---\nname: ambient-leaked-skill\ndescription: Global ambient skill\n---\n",
+      "---\nname: ambient-leaked-skill\ndescription: Unmanaged skill\n---\n",
       "utf8",
     );
     await writeFile(

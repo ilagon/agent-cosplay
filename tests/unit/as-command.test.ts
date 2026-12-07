@@ -41,8 +41,8 @@ describe("translateAsToRunOptions", () => {
     ).toThrow(/harness/i);
   });
 
-  test("rejects arbitrary binaries and non-harness tokens after '--'", () => {
-    for (const token of ["bash", "/bin/sh", "/usr/local/bin/claude", "./evil", "--flag", ""]) {
+  test("rejects arbitrary binaries, test-only 'fake' harness, and non-harness tokens after '--'", () => {
+    for (const token of ["bash", "/bin/sh", "/usr/local/bin/claude", "./evil", "--flag", "fake", ""]) {
       expect(() =>
         translateAsToRunOptions({
           profile: "coding",

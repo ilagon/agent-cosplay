@@ -1,5 +1,5 @@
 import type { Command } from "commander";
-import { getSupportedHarnessIds, isRegisteredHarnessId } from "../harnesses/registry.ts";
+import { getSupportedHarnessIds, isSupportedHarnessId } from "../harnesses/registry.ts";
 import { runSession } from "../runtime/launch.ts";
 
 export interface AsCommandInput {
@@ -31,7 +31,7 @@ export function translateAsToRunOptions(input: AsCommandInput): AsTranslatedRunO
   }
 
   const [harnessToken, ...restNativeArgs] = input.passthroughArgs;
-  if (harnessToken === undefined || !isRegisteredHarnessId(harnessToken)) {
+  if (harnessToken === undefined || !isSupportedHarnessId(harnessToken)) {
     const supported = getSupportedHarnessIds().join(", ");
     throw new Error(
       `Unsupported harness "${harnessToken ?? ""}" after "--". Supported harnesses: ${supported}. Arbitrary binaries cannot be executed via "cosplay as".`,

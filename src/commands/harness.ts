@@ -1,4 +1,5 @@
 import type { Command } from "commander";
+import type { HarnessAdapter } from "../harnesses/adapter.ts";
 import { listHarnessAdapters } from "../harnesses/registry.ts";
 import type { EnvMap } from "../types.ts";
 
@@ -13,39 +14,45 @@ export interface ListedHarness {
   readonly notes: string | null;
 }
 
+export async function inspectHarnessAdapter(
+  adapter: HarnessAdapter,
+  env: EnvMap = process.env,
+): Promise<ListedHarness> {
+  const displayName = adapter.displayName ?? adapter.id;
+  const installation = await adapter.detect(env);
+
+  if (!installation) {
+    return {
+      id: adapter.id,
+      displayName,
+      adapterVersion: adapter.version,
+      installed: false,
+      version: null,
+      executable: null,
+      strictIsolation: false,
+      notes: "Not installed or not found on PATH.",
+    };
+  }
+
+  const caps = await adapter.capabilities(installation, env);
+  return {
+    id: adapter.id,
+    displayName,
+    adapterVersion: adapter.version,
+    installed: true,
+    version: installation.version,
+    executable: installation.executable,
+    strictIsolation: caps.strictIsolation,
+    notes: caps.notes ?? null,
+  };
+}
+
 export async function listHarnesses(env: EnvMap = process.env): Promise<ListedHarness[]> {
   const adapters = listHarnessAdapters();
   const results: ListedHarness[] = [];
 
   for (const adapter of adapters) {
-    const displayName = adapter.displayName ?? adapter.id;
-    const installation = await adapter.detect(env);
-
-    if (!installation) {
-      results.push({
-        id: adapter.id,
-        displayName,
-        adapterVersion: adapter.version,
-        installed: false,
-        version: null,
-        executable: null,
-        strictIsolation: false,
-        notes: "Not installed or not found on PATH.",
-      });
-      continue;
-    }
-
-    const caps = await adapter.capabilities(installation, env);
-    results.push({
-      id: adapter.id,
-      displayName,
-      adapterVersion: adapter.version,
-      installed: true,
-      version: installation.version,
-      executable: installation.executable,
-      strictIsolation: caps.strictIsolation,
-      notes: caps.notes ?? null,
-    });
+    results.push(await inspectHarnessAdapter(adapter, env));
   }
 
   return results;

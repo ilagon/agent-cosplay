@@ -84,7 +84,7 @@ cosplay skill enable owner/skills -p coding
 cosplay skill disable some-unneeded-skill -p coding
 ```
 
-If you already have unmanaged global skills under `~/.agents/skills`, check `cosplay doctor` for unmanaged/blocking sources and import them with `cosplay skill import <path>`.
+If you already have Unmanaged Skills under `~/.agents/skills`, check `cosplay doctor` for unmanaged/blocking sources and import them with `cosplay skill import <path>`.
 
 ### 4. Register a project (optional)
 

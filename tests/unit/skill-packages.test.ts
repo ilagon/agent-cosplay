@@ -71,20 +71,11 @@ function createScriptedPrompts(steps: {
     intro(title) {
       calls.push(`intro:${title}`);
     },
-    outro(msg) {
-      calls.push(`outro:${msg}`);
-    },
     note(_msg, title) {
       calls.push(`note:${title ?? ""}`);
     },
     cancel(msg) {
       calls.push(`cancel:${msg}`);
-    },
-    logInfo(msg) {
-      calls.push(`info:${msg}`);
-    },
-    logWarn(msg) {
-      calls.push(`warn:${msg}`);
     },
     logError(msg) {
       calls.push(`error:${msg}`);

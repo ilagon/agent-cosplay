@@ -52,21 +52,12 @@ function createScriptedPrompts(steps: {
     intro(title) {
       calls.push(`intro:${title}`);
     },
-    outro(msg) {
-      calls.push(`outro:${msg}`);
-    },
     note(message, title) {
       calls.push(`note:${title ?? ""}`);
       notes.push({ title, message });
     },
     cancel(msg) {
       calls.push(`cancel:${msg}`);
-    },
-    logInfo(msg) {
-      calls.push(`info:${msg}`);
-    },
-    logWarn(msg) {
-      calls.push(`warn:${msg}`);
     },
     logError(msg) {
       calls.push(`error:${msg}`);

@@ -8,11 +8,8 @@ export interface PromptOption<T extends string = string> {
 
 export interface PromptAdapter {
   intro(title: string): void;
-  outro(message: string): void;
   note(message: string, title?: string): void;
   cancel(message: string): void;
-  logInfo(message: string): void;
-  logWarn(message: string): void;
   logError(message: string): void;
   select<T extends string>(options: {
     message: string;
@@ -29,25 +26,26 @@ export interface PromptAdapter {
   isCancel(value: unknown): value is symbol;
 }
 
+function toClackOptions<T extends string>(
+  options: readonly PromptOption<T>[],
+): clack.Option<T>[] {
+  return options.map((opt) => ({
+    value: opt.value,
+    label: opt.label,
+    ...(opt.hint !== undefined ? { hint: opt.hint } : {}),
+  })) as clack.Option<T>[];
+}
+
 export function createClackPromptAdapter(): PromptAdapter {
   return {
     intro(title) {
       clack.intro(title);
-    },
-    outro(message) {
-      clack.outro(message);
     },
     note(message, title) {
       clack.note(message, title);
     },
     cancel(message) {
       clack.cancel(message);
-    },
-    logInfo(message) {
-      clack.log.info(message);
-    },
-    logWarn(message) {
-      clack.log.warn(message);
     },
     logError(message) {
       clack.log.error(message);
@@ -59,11 +57,7 @@ export function createClackPromptAdapter(): PromptAdapter {
     }) {
       return clack.select<T>({
         message: options.message,
-        options: options.options.map((opt) => ({
-          value: opt.value,
-          label: opt.label,
-          ...(opt.hint !== undefined ? { hint: opt.hint } : {}),
-        })) as clack.Option<T>[],
+        options: toClackOptions(options.options),
         ...(options.initialValue !== undefined ? { initialValue: options.initialValue } : {}),
       });
     },
@@ -75,11 +69,7 @@ export function createClackPromptAdapter(): PromptAdapter {
     }) {
       return clack.multiselect<T>({
         message: options.message,
-        options: options.options.map((opt) => ({
-          value: opt.value,
-          label: opt.label,
-          ...(opt.hint !== undefined ? { hint: opt.hint } : {}),
-        })) as clack.Option<T>[],
+        options: toClackOptions(options.options),
         ...(options.initialValues !== undefined
           ? { initialValues: [...options.initialValues] }
           : {}),

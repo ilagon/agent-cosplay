@@ -9,8 +9,11 @@ const ADAPTERS: ReadonlyMap<string, () => HarnessAdapter> = new Map<string, () =
   ["fake", () => new FakeHarnessAdapter()],
 ]);
 
-export function isRegisteredHarnessId(harnessId: string): boolean {
-  return ADAPTERS.has(harnessId);
+export function isSupportedHarnessId(
+  harnessId: string,
+  options?: { includeFake?: boolean },
+): boolean {
+  return getSupportedHarnessIds(options).includes(harnessId);
 }
 
 export function getHarnessAdapter(harnessId: string): HarnessAdapter {

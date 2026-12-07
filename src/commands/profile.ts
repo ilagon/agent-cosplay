@@ -65,13 +65,20 @@ function renderProfileAgentsMd(name: string): string {
   ].join("\n");
 }
 
-export async function createProfile(options: CreateProfileOptions): Promise<CreatedProfile> {
-  const paths = options.paths ?? resolveCosplayPaths();
+function validateCreateProfileInputs(
+  options: CreateProfileOptions,
+  paths: CosplayPaths,
+): string {
   const profileDir = assertValidProfileName(options.name, paths.profilesDir);
-
   if (options.defaultHarness !== undefined && options.defaultHarness.trim().length === 0) {
     throw new Error("Default harness must not be empty.");
   }
+  return profileDir;
+}
+
+export async function createProfile(options: CreateProfileOptions): Promise<CreatedProfile> {
+  const paths = options.paths ?? resolveCosplayPaths();
+  const profileDir = validateCreateProfileInputs(options, paths);
 
   await mkdir(paths.profilesDir, { recursive: true });
 
@@ -137,11 +144,7 @@ export async function createProfileInteractive(
   options: CreateProfileInteractiveOptions,
 ): Promise<CreateProfileInteractiveResult> {
   const paths = options.paths ?? resolveCosplayPaths();
-  const profileDir = assertValidProfileName(options.name, paths.profilesDir);
-
-  if (options.defaultHarness !== undefined && options.defaultHarness.trim().length === 0) {
-    throw new Error("Default harness must not be empty.");
-  }
+  const profileDir = validateCreateProfileInputs(options, paths);
 
   // Fail before prompting if the profile already exists.
   try {

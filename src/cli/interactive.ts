@@ -1,12 +1,12 @@
 import { access, realpath } from "node:fs/promises";
 import { resolve } from "node:path";
-import { listHarnesses, type ListedHarness } from "../commands/harness.ts";
+import { inspectHarnessAdapter, listHarnesses, type ListedHarness } from "../commands/harness.ts";
 import { listProfiles } from "../commands/profile.ts";
 import { loadCosplayConfig } from "../config/load.ts";
 import { resolveCosplayPaths } from "../config/paths.ts";
 import { redactText } from "../diagnostics/redaction.ts";
-import { getHarnessAdapter, isRegisteredHarnessId } from "../harnesses/registry.ts";
-import { listProjects, loadProjectsConfig, type ListedProject } from "../projects/registry.ts";
+import { getHarnessAdapter, isSupportedHarnessId } from "../harnesses/registry.ts";
+import { listProjects, type ListedProject } from "../projects/registry.ts";
 import { inspectSession, type InspectSessionResult } from "../runtime/inspect.ts";
 import { runSession, type RunSessionOptions, type RunSessionResult } from "../runtime/launch.ts";
 import type { EnvMap } from "../types.ts";
@@ -96,36 +96,11 @@ async function resolveAvailableHarnesses(
   const extra: ListedHarness[] = [];
 
   for (const id of configuredDefaultIds) {
-    if (!id || seen.has(id) || !isRegisteredHarnessId(id)) {
+    if (!id || seen.has(id) || !isSupportedHarnessId(id, { includeFake: true })) {
       continue;
     }
     seen.add(id);
-    const adapter = getHarnessAdapter(id);
-    const installation = await adapter.detect(env);
-    if (!installation) {
-      extra.push({
-        id: adapter.id,
-        displayName: adapter.displayName ?? adapter.id,
-        adapterVersion: adapter.version,
-        installed: false,
-        version: null,
-        executable: null,
-        strictIsolation: false,
-        notes: "Not installed or not found on PATH.",
-      });
-    } else {
-      const caps = await adapter.capabilities(installation, env);
-      extra.push({
-        id: adapter.id,
-        displayName: adapter.displayName ?? adapter.id,
-        adapterVersion: adapter.version,
-        installed: true,
-        version: installation.version,
-        executable: installation.executable,
-        strictIsolation: caps.strictIsolation,
-        notes: caps.notes ?? null,
-      });
-    }
+    extra.push(await inspectHarnessAdapter(getHarnessAdapter(id), env));
   }
 
   return [...base, ...extra];
@@ -185,7 +160,6 @@ export async function runInteractiveLauncher(
 
   const cosplayConfig = await loadCosplayConfig(paths.cosplayFile);
   const listedProjects = await listProjects(paths);
-  const projectsConfig = await loadProjectsConfig(paths.projectsFile);
   const profiles = await listProfiles(paths);
 
   if (profiles.length === 0) {
@@ -257,13 +231,8 @@ export async function runInteractiveLauncher(
     selectedProjectEntry = listedProjects.find((p) => p.alias === alias);
   }
 
-  const projectDefaults =
-    selectedProjectEntry !== undefined
-      ? projectsConfig.projects[selectedProjectEntry.alias]
-      : undefined;
-
   // 2. Profile selection (normal precedence: project default > global default)
-  const preferredProfile = projectDefaults?.default_profile ?? cosplayConfig.default_profile;
+  const preferredProfile = selectedProjectEntry?.default_profile ?? cosplayConfig.default_profile;
   const initialProfile = pickInitialProfile(profiles, preferredProfile);
   const profileOptions: PromptOption<string>[] = profiles.map((p) => ({
     value: p.name,
@@ -286,7 +255,7 @@ export async function runInteractiveLauncher(
 
   // 3. Harness selection (normal precedence: project default > profile default > global default)
   const preferredHarness =
-    projectDefaults?.default_harness ??
+    selectedProjectEntry?.default_harness ??
     chosenProfile?.default_harness ??
     cosplayConfig.default_harness;
   const initialHarness = pickInitialHarness(harnesses, preferredHarness);
