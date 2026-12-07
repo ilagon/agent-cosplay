@@ -4,10 +4,14 @@
 
 **Blocked by:** 03
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] Running `init` twice creates missing files only; existing user files are byte-identical afterwards (AC01)
-- [ ] All writes are atomic
-- [ ] `profile create` refuses existing names and invalid or traversal names
-- [ ] `profile list` supports `--json`
-- [ ] Non-interactive failures exit nonzero with actionable stderr
+- [x] Running `init` twice creates missing files only; existing user files are byte-identical afterwards (AC01)
+- [x] All writes are atomic
+- [x] `profile create` refuses existing names and invalid or traversal names
+- [x] `profile list` supports `--json`
+- [x] Non-interactive failures exit nonzero with actionable stderr
+
+## Comments
+
+- **2026-12-07:** Implemented and landed on `main` (`2845825`). Verified with `tsc --noEmit` (0 errors) and `bun test` (unit, integration, and cross-feature e2e suites passing).
