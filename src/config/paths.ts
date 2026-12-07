@@ -21,7 +21,11 @@ export function resolveCosplayPaths(
   env: EnvMap = process.env,
   homeDir: string = env.HOME && env.HOME.trim().length > 0 ? env.HOME : homedir(),
 ): CosplayPaths {
-  const configDir = join(homeDir, ".cosplay");
+  const rawConfigDir = env.COSPLAY_CONFIG_DIR?.trim();
+  const configDir =
+    rawConfigDir && isAbsolute(rawConfigDir)
+      ? resolve(rawConfigDir)
+      : join(homeDir, ".cosplay");
   const xdgDataHome = env.XDG_DATA_HOME?.trim();
   const dataRoot =
     xdgDataHome && isAbsolute(xdgDataHome)

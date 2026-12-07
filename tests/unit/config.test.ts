@@ -53,6 +53,25 @@ describe("resolveCosplayPaths", () => {
     expect(fromBlank.dataDir).toBe("/tmp/fake-home/.local/share/cosplay");
     expect(fromRelative.dataDir).toBe("/tmp/fake-home/.local/share/cosplay");
   });
+
+  test("uses COSPLAY_CONFIG_DIR when set and absolute, ignoring blank or relative values", () => {
+    const custom = resolveCosplayPaths(
+      { COSPLAY_CONFIG_DIR: "/tmp/custom-cosplay-cfg" },
+      "/tmp/fake-home",
+    );
+    expect(custom.configDir).toBe("/tmp/custom-cosplay-cfg");
+    expect(custom.cosplayFile).toBe("/tmp/custom-cosplay-cfg/cosplay.yaml");
+    expect(custom.profilesDir).toBe("/tmp/custom-cosplay-cfg/profiles");
+
+    const blank = resolveCosplayPaths({ COSPLAY_CONFIG_DIR: "   " }, "/tmp/fake-home");
+    expect(blank.configDir).toBe("/tmp/fake-home/.cosplay");
+
+    const relativeCfg = resolveCosplayPaths(
+      { COSPLAY_CONFIG_DIR: "relative/cosplay" },
+      "/tmp/fake-home",
+    );
+    expect(relativeCfg.configDir).toBe("/tmp/fake-home/.cosplay");
+  });
 });
 
 describe("expandUserPath", () => {
