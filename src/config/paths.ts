@@ -6,6 +6,7 @@ export interface CosplayPaths {
   readonly homeDir: string;
   readonly configDir: string;
   readonly cosplayFile: string;
+  readonly projectsFile: string;
   readonly commonInstructionsFile: string;
   readonly profilesDir: string;
   readonly dataDir: string;
@@ -31,6 +32,7 @@ export function resolveCosplayPaths(
     homeDir,
     configDir,
     cosplayFile: join(configDir, "cosplay.yaml"),
+    projectsFile: join(configDir, "projects.yaml"),
     commonInstructionsFile: join(configDir, "AGENTS.md"),
     profilesDir: join(configDir, "profiles"),
     dataDir,
