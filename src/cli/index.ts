@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { Command } from "commander";
 import pkg from "../../package.json";
+import { registerHarnessCommand } from "../commands/harness.ts";
 import { registerInitCommand } from "../commands/init.ts";
 import { registerProfileCommand } from "../commands/profile.ts";
 import { registerProjectCommand } from "../commands/project.ts";
@@ -50,6 +51,7 @@ export function createProgram(nativeArgs: readonly string[] = []): Command {
 
   registerProjectCommand(program);
   registerSkillCommand(program);
+  registerHarnessCommand(program);
 
   return program;
 }

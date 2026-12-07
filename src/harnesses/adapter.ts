@@ -20,6 +20,26 @@ export interface Diagnostic {
   readonly remediation?: string;
 }
 
+export type AmbientSourceStatus = "suppressed" | "allowed" | "blocking" | "unmanaged";
+
+export interface AmbientSource {
+  readonly category: string;
+  readonly path: string;
+  readonly status: AmbientSourceStatus;
+  readonly entries?: readonly string[];
+  readonly detail: string;
+  readonly remediation?: string;
+}
+
+export interface DryRunValidationContext {
+  readonly installation: HarnessInstallation | null;
+  readonly profile: LoadedProfile;
+  readonly projectRealPath: string;
+  readonly selectedSkillNames: readonly string[];
+  readonly nativeArgs: readonly string[];
+  readonly env: EnvMap;
+}
+
 export interface LaunchContext {
   readonly sessionId: string;
   readonly installation: HarnessInstallation;
@@ -43,9 +63,12 @@ export interface LaunchSpec {
 
 export interface HarnessAdapter {
   readonly id: string;
+  readonly displayName?: string;
   readonly version: string;
-  detect(): Promise<HarnessInstallation | null>;
-  capabilities(installation: HarnessInstallation): Promise<Capabilities>;
+  detect(env?: EnvMap): Promise<HarnessInstallation | null>;
+  capabilities(installation: HarnessInstallation, env?: EnvMap): Promise<Capabilities>;
+  inspectAmbient?(env: EnvMap, projectRealPath?: string): Promise<AmbientSource[]>;
+  validateDryRun?(context: DryRunValidationContext): Promise<Diagnostic[]>;
   validate(context: LaunchContext): Promise<Diagnostic[]>;
   prepare(context: LaunchContext): Promise<LaunchSpec>;
   cleanup(session: SessionManifest): Promise<void>;

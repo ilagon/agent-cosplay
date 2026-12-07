@@ -179,12 +179,12 @@ export async function runSession(options: RunSessionOptions): Promise<RunSession
     callerCwd,
   );
 
-  const installation = await adapter.detect();
+  const installation = await adapter.detect(env);
   if (!installation) {
     throw new Error(`Harness "${adapter.id}" is not installed or could not be detected.`);
   }
 
-  const capabilities = await adapter.capabilities(installation);
+  const capabilities = await adapter.capabilities(installation, env);
   if (!capabilities.strictIsolation) {
     const detail = capabilities.notes ? `: ${capabilities.notes}` : "";
     throw new Error(

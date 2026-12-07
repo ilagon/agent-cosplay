@@ -1,7 +1,9 @@
 import type { HarnessAdapter } from "./adapter.ts";
+import { ClaudeCodeAdapter } from "./claude.ts";
 import { FakeHarnessAdapter } from "./fake.ts";
 
-const ADAPTERS: ReadonlyMap<string, () => HarnessAdapter> = new Map([
+const ADAPTERS: ReadonlyMap<string, () => HarnessAdapter> = new Map<string, () => HarnessAdapter>([
+  ["claude", () => new ClaudeCodeAdapter()],
   ["fake", () => new FakeHarnessAdapter()],
 ]);
 
@@ -12,4 +14,13 @@ export function getHarnessAdapter(harnessId: string): HarnessAdapter {
     throw new Error(`Unknown harness "${harnessId}". Available harnesses: ${known}`);
   }
   return factory();
+}
+
+export function getSupportedHarnessIds(options?: { includeFake?: boolean }): string[] {
+  const includeFake = options?.includeFake ?? false;
+  return Array.from(ADAPTERS.keys()).filter((id) => includeFake || id !== "fake");
+}
+
+export function listHarnessAdapters(options?: { includeFake?: boolean }): HarnessAdapter[] {
+  return getSupportedHarnessIds(options).map((id) => getHarnessAdapter(id));
 }

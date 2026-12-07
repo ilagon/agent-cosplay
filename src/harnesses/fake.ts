@@ -7,15 +7,16 @@ import type {
   LaunchContext,
   LaunchSpec,
 } from "./adapter.ts";
-import type { SessionManifest } from "../types.ts";
+import type { EnvMap, SessionManifest } from "../types.ts";
 
 const FAKE_BIN_PATH = resolve(import.meta.dir, "./fake-bin.ts");
 
 export class FakeHarnessAdapter implements HarnessAdapter {
   readonly id = "fake";
+  readonly displayName = "Fake Harness";
   readonly version = "0.1.0";
 
-  async detect(): Promise<HarnessInstallation | null> {
+  async detect(_env?: EnvMap): Promise<HarnessInstallation | null> {
     return {
       id: this.id,
       executable: process.execPath,
@@ -23,7 +24,7 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     };
   }
 
-  async capabilities(_installation: HarnessInstallation): Promise<Capabilities> {
+  async capabilities(_installation: HarnessInstallation, _env?: EnvMap): Promise<Capabilities> {
     return {
       strictIsolation: true,
       notes: "Inert fake harness for testing and walking-skeleton verification",
