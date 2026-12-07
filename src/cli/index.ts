@@ -1,6 +1,8 @@
 #!/usr/bin/env bun
 import { Command } from "commander";
 import pkg from "../../package.json";
+import { registerInitCommand } from "../commands/init.ts";
+import { registerProfileCommand } from "../commands/profile.ts";
 import { runSession } from "../runtime/launch.ts";
 
 export function splitPassthroughArgs(argv: readonly string[]): {
@@ -24,6 +26,9 @@ export function createProgram(nativeArgs: readonly string[] = []): Command {
     .name("cosplay")
     .description("Same agent. Different character.")
     .version(pkg.version);
+
+  registerInitCommand(program);
+  registerProfileCommand(program);
 
   program
     .command("run")
