@@ -1,8 +1,10 @@
 #!/usr/bin/env bun
 import { Command } from "commander";
 import pkg from "../../package.json";
+import { registerDoctorCommand } from "../commands/doctor.ts";
 import { registerHarnessCommand } from "../commands/harness.ts";
 import { registerInitCommand } from "../commands/init.ts";
+import { registerInspectCommand } from "../commands/inspect.ts";
 import { registerProfileCommand } from "../commands/profile.ts";
 import { registerProjectCommand } from "../commands/project.ts";
 import { registerSkillCommand } from "../commands/skill.ts";
@@ -52,6 +54,8 @@ export function createProgram(nativeArgs: readonly string[] = []): Command {
   registerProjectCommand(program);
   registerSkillCommand(program);
   registerHarnessCommand(program);
+  registerInspectCommand(program, nativeArgs);
+  registerDoctorCommand(program);
 
   return program;
 }
