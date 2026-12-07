@@ -2,6 +2,7 @@ import type { Command } from "commander";
 import { resolveCosplayPaths } from "../config/paths.ts";
 import { importLocalSkill, type LocalSkillPreImportInfo } from "../skills/import.ts";
 import { listSkills, type SkillListItem } from "../skills/list.ts";
+import { registerSkillInstallCommand } from "./skill-install.ts";
 
 function formatPreImportNotice(info: LocalSkillPreImportInfo): string {
   const lines = [
@@ -63,6 +64,8 @@ export function registerSkillCommand(program: Command): void {
   const skillCmd = program
     .command("skill")
     .description("Manage skills in the immutable Cosplay registry");
+
+  registerSkillInstallCommand(skillCmd);
 
   skillCmd
     .command("import")
