@@ -1,6 +1,7 @@
 #!/usr/bin/env bun
 import { Command } from "commander";
 import pkg from "../../package.json";
+import { registerAsCommand } from "../commands/as.ts";
 import { registerDoctorCommand } from "../commands/doctor.ts";
 import { registerHarnessCommand } from "../commands/harness.ts";
 import { registerInitCommand } from "../commands/init.ts";
@@ -9,6 +10,8 @@ import { registerProfileCommand } from "../commands/profile.ts";
 import { registerProjectCommand } from "../commands/project.ts";
 import { registerSkillCommand } from "../commands/skill.ts";
 import { runSession } from "../runtime/launch.ts";
+import { runInteractiveLauncher } from "./interactive.ts";
+import { isInteractiveTty } from "./prompts.ts";
 
 export function splitPassthroughArgs(argv: readonly string[]): {
   cliArgv: string[];
@@ -52,10 +55,32 @@ export function createProgram(nativeArgs: readonly string[] = []): Command {
     });
 
   registerProjectCommand(program);
+  registerAsCommand(program, nativeArgs);
   registerSkillCommand(program);
   registerHarnessCommand(program);
   registerInspectCommand(program, nativeArgs);
   registerDoctorCommand(program);
+
+  program.action(async () => {
+    if (nativeArgs.length > 0) {
+      throw new Error(
+        'Unexpected passthrough arguments after "--". Use "cosplay run <target> -- <args>" or "cosplay as <profile> -- <harness> <args>".',
+      );
+    }
+
+    if (!isInteractiveTty()) {
+      process.stderr.write(program.helpInformation());
+      process.exitCode = 1;
+      return;
+    }
+
+    const result = await runInteractiveLauncher({
+      cwd: process.cwd(),
+      env: process.env,
+      isTTY: true,
+    });
+    process.exitCode = result.exitCode;
+  });
 
   return program;
 }
