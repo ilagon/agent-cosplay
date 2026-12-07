@@ -4,6 +4,7 @@ import pkg from "../../package.json";
 import { registerInitCommand } from "../commands/init.ts";
 import { registerProfileCommand } from "../commands/profile.ts";
 import { registerProjectCommand } from "../commands/project.ts";
+import { registerSkillCommand } from "../commands/skill.ts";
 import { runSession } from "../runtime/launch.ts";
 
 export function splitPassthroughArgs(argv: readonly string[]): {
@@ -48,6 +49,7 @@ export function createProgram(nativeArgs: readonly string[] = []): Command {
     });
 
   registerProjectCommand(program);
+  registerSkillCommand(program);
 
   return program;
 }
