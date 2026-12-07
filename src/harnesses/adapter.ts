@@ -67,9 +67,9 @@ export interface HarnessAdapter {
   readonly version: string;
   detect(env?: EnvMap): Promise<HarnessInstallation | null>;
   capabilities(installation: HarnessInstallation, env?: EnvMap): Promise<Capabilities>;
-  inspectAmbient?(env: EnvMap, projectRealPath?: string): Promise<AmbientSource[]>;
-  validateDryRun?(context: DryRunValidationContext): Promise<Diagnostic[]>;
   validate(context: LaunchContext): Promise<Diagnostic[]>;
+  validateDryRun?(context: DryRunValidationContext): Promise<Diagnostic[]>;
+  inspectAmbient?(env: EnvMap, projectRealPath?: string): Promise<AmbientSource[]>;
   prepare(context: LaunchContext): Promise<LaunchSpec>;
   cleanup(session: SessionManifest): Promise<void>;
 }
