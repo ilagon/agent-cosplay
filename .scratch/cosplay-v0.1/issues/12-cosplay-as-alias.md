@@ -4,9 +4,13 @@
 
 **Blocked by:** 05, 09
 
-**Status:** ready-for-agent
+**Status:** done
 
-- [ ] `as coding -w allsight -- claude` produces the same launch spec as `run allsight -p coding -H claude`
-- [ ] A first token after `--` that isn't a harness ID is rejected, so arbitrary binaries never run
-- [ ] Reserved flags are rejected exactly as in `run` (AC12)
-- [ ] `--help` documents the syntax
+- [x] `as coding -w allsight -- claude` produces the same launch spec as `run allsight -p coding -H claude`
+- [x] A first token after `--` that isn't a harness ID is rejected, so arbitrary binaries never run
+- [x] Reserved flags are rejected exactly as in `run` (AC12)
+- [x] `--help` documents the syntax
+
+## Comments
+
+- **2026-12-08:** Implemented `cosplay as` in `src/commands/as.ts` (`translateAsToRunOptions`, `registerAsCommand`) forwarding into `runSession` and validating the post-`--` harness token with `isSupportedHarnessId` (excluding test-only `fake`). Verified with `bun run typecheck` (0 errors), `tests/unit/as-command.test.ts` (5 pass), `tests/integration/cli-as.test.ts` (5 pass), and the full `bun test` suite.
