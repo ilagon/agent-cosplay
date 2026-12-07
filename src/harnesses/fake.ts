@@ -1,0 +1,59 @@
+import { resolve } from "node:path";
+import type {
+  Capabilities,
+  Diagnostic,
+  HarnessAdapter,
+  HarnessInstallation,
+  LaunchContext,
+  LaunchSpec,
+} from "./adapter.ts";
+import type { SessionManifest } from "../types.ts";
+
+const FAKE_BIN_PATH = resolve(import.meta.dir, "./fake-bin.ts");
+
+export class FakeHarnessAdapter implements HarnessAdapter {
+  readonly id = "fake";
+  readonly version = "0.1.0";
+
+  async detect(): Promise<HarnessInstallation | null> {
+    return {
+      id: this.id,
+      executable: process.execPath,
+      version: this.version,
+    };
+  }
+
+  async capabilities(_installation: HarnessInstallation): Promise<Capabilities> {
+    return {
+      strictIsolation: true,
+      notes: "Inert fake harness for testing and walking-skeleton verification",
+    };
+  }
+
+  async validate(_context: LaunchContext): Promise<Diagnostic[]> {
+    return [];
+  }
+
+  async prepare(context: LaunchContext): Promise<LaunchSpec> {
+    const env: Record<string, string | undefined> = {
+      ...context.env,
+      COSPLAY_SESSION_ID: context.sessionId,
+      COSPLAY_PROFILE: context.profile.name,
+      COSPLAY_RUNTIME_DIR: context.runtimeDir,
+      ...(context.instructionsFile !== undefined
+        ? { COSPLAY_INSTRUCTIONS_FILE: context.instructionsFile }
+        : {}),
+    };
+
+    return {
+      executable: context.installation.executable,
+      args: [FAKE_BIN_PATH, ...context.nativeArgs],
+      cwd: context.projectRealPath,
+      env,
+    };
+  }
+
+  async cleanup(_session: SessionManifest): Promise<void> {
+    // Session runtime and manifest are retained for inspection; no external state to clean up.
+  }
+}
