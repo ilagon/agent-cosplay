@@ -6,6 +6,14 @@ import { atomicWriteFile } from "../config/atomic.ts";
 import { loadCosplayConfig, loadProfile } from "../config/load.ts";
 import { resolveCosplayPaths, type CosplayPaths } from "../config/paths.ts";
 import { ProfileNameSchema } from "../config/schemas.ts";
+import {
+  createClackPromptAdapter,
+  isInteractiveTty,
+  type PromptAdapter,
+} from "../cli/prompts.ts";
+import { enableSkill } from "../skills/enable.ts";
+import { loadSkillsLock } from "../skills/lockfile.ts";
+import { groupSkillsByPackage, pickSkillsForProfile } from "../skills/picker.ts";
 import { signalToExitCode, type EnvMap } from "../types.ts";
 
 export interface ProfileListItem {
@@ -107,6 +115,88 @@ export async function createProfile(options: CreateProfileOptions): Promise<Crea
     profileDir,
     profileFile,
     instructionsFile,
+  };
+}
+
+export interface CreateProfileInteractiveOptions extends CreateProfileOptions {
+  readonly isTTY?: boolean;
+  readonly prompts?: PromptAdapter;
+}
+
+export type CreateProfileInteractiveResult =
+  | {
+      readonly status: "created";
+      readonly profile: CreatedProfile;
+      readonly skills: readonly string[];
+    }
+  | {
+      readonly status: "cancelled";
+    };
+
+export async function createProfileInteractive(
+  options: CreateProfileInteractiveOptions,
+): Promise<CreateProfileInteractiveResult> {
+  const paths = options.paths ?? resolveCosplayPaths();
+  const profileDir = assertValidProfileName(options.name, paths.profilesDir);
+
+  if (options.defaultHarness !== undefined && options.defaultHarness.trim().length === 0) {
+    throw new Error("Default harness must not be empty.");
+  }
+
+  // Fail before prompting if the profile already exists.
+  try {
+    await lstat(profileDir);
+    throw new Error(
+      `Profile "${options.name}" already exists at ${profileDir}. Choose another name or run "cosplay profile edit ${options.name}".`,
+    );
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
+      throw err;
+    }
+  }
+
+  const isTTY = options.isTTY ?? isInteractiveTty();
+  let selectedSkills: string[] = [];
+
+  if (isTTY) {
+    const lock = await loadSkillsLock(paths.skillsLockFile);
+    const packages = groupSkillsByPackage(lock);
+    if (packages.length > 0) {
+      const prompts = options.prompts ?? createClackPromptAdapter();
+      const picked = await pickSkillsForProfile({
+        profileName: options.name,
+        packages,
+        prompts,
+      });
+      if (picked === null) {
+        return { status: "cancelled" };
+      }
+      selectedSkills = picked;
+    }
+  }
+
+  const profile = await createProfile({
+    name: options.name,
+    description: options.description,
+    defaultHarness: options.defaultHarness,
+    paths,
+  });
+
+  if (selectedSkills.length > 0) {
+    try {
+      for (const skillId of selectedSkills) {
+        await enableSkill(skillId, profile.name, paths);
+      }
+    } catch (err) {
+      await rm(profile.profileDir, { recursive: true, force: true }).catch(() => {});
+      throw err;
+    }
+  }
+
+  return {
+    status: "created",
+    profile,
+    skills: selectedSkills,
   };
 }
 
@@ -490,16 +580,24 @@ export function registerProfileCommand(program: Command): void {
     .option("-d, --description <text>", "Profile description")
     .option("-H, --harness <harness>", "Default harness ID for this profile")
     .action(async (name: string, options: { description?: string; harness?: string }) => {
-      const created = await createProfile({
+      const result = await createProfileInteractive({
         name,
         description: options.description,
         defaultHarness: options.harness,
       });
-      process.stdout.write(
-        `Created profile "${created.name}" at ${created.profileDir}\n` +
-          `  ${created.profileFile}\n` +
-          `  ${created.instructionsFile}\n`,
-      );
+      if (result.status === "cancelled") {
+        return;
+      }
+      const { profile, skills } = result;
+      const lines = [
+        `Created profile "${profile.name}" at ${profile.profileDir}`,
+        `  ${profile.profileFile}`,
+        `  ${profile.instructionsFile}`,
+      ];
+      if (skills.length > 0) {
+        lines.push(`  enabled ${skills.length} skill(s): ${skills.join(", ")}`);
+      }
+      process.stdout.write(`${lines.join("\n")}\n`);
     });
 
   profile
