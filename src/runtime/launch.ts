@@ -1,15 +1,19 @@
-import { realpath, stat } from "node:fs/promises";
-import { resolve } from "node:path";
 import { loadCosplayConfig, loadProfile, type LoadedProfile } from "../config/load.ts";
-import { expandUserPath, resolveCosplayPaths, type CosplayPaths } from "../config/paths.ts";
+import { resolveCosplayPaths, type CosplayPaths } from "../config/paths.ts";
 import type { HarnessAdapter, LaunchSpec } from "../harnesses/adapter.ts";
 import { getHarnessAdapter } from "../harnesses/registry.ts";
+import { loadProjectsConfig } from "../projects/registry.ts";
 import {
   signalToExitCode,
   type EnvMap,
   type SessionManifest,
   type SessionStatus,
 } from "../types.ts";
+import {
+  resolveHarnessId,
+  resolveProfileName,
+  resolveProjectTarget,
+} from "./resolve.ts";
 import { compileSessionRuntime, writeSessionManifest } from "./session.ts";
 
 export interface RunSessionOptions {
@@ -38,30 +42,6 @@ function filterDefinedEnv(env: EnvMap): Record<string, string> {
   return clean;
 }
 
-async function resolveProjectRealPath(
-  rawPath: string,
-  callerCwd: string,
-  homeDir: string,
-): Promise<string> {
-  if (rawPath.trim().length === 0) {
-    throw new Error("Project path must not be empty.");
-  }
-
-  const expanded = expandUserPath(rawPath, homeDir);
-  const absolute = resolve(callerCwd, expanded);
-
-  let info;
-  try {
-    info = await stat(absolute);
-  } catch {
-    throw new Error(`Project path does not exist: ${absolute}`);
-  }
-  if (!info.isDirectory()) {
-    throw new Error(`Project path is not a directory: ${absolute}`);
-  }
-  return realpath(absolute);
-}
-
 async function resolveLaunchInputs(
   options: RunSessionOptions,
   paths: CosplayPaths,
@@ -71,34 +51,40 @@ async function resolveLaunchInputs(
   profile: LoadedProfile;
   adapter: HarnessAdapter;
 }> {
-  const projectRealPath = await resolveProjectRealPath(
-    options.projectPath,
+  const projectsConfig = await loadProjectsConfig(paths.projectsFile);
+  const resolvedTarget = await resolveProjectTarget({
+    target: options.projectPath,
     callerCwd,
-    paths.homeDir,
-  );
+    paths,
+    projectsConfig,
+  });
 
   const cosplayConfig = await loadCosplayConfig(paths.cosplayFile);
 
-  const profileName = options.profile ?? cosplayConfig.default_profile;
-  if (!profileName) {
-    throw new Error(
-      `No profile specified. Pass -p <profile> or set default_profile in ${paths.cosplayFile}`,
-    );
-  }
+  const resolvedProfile = resolveProfileName({
+    cliProfile: options.profile,
+    projectDefaultProfile: resolvedTarget.project?.default_profile,
+    globalDefaultProfile: cosplayConfig.default_profile,
+    cosplayFile: paths.cosplayFile,
+    projectsFile: paths.projectsFile,
+  });
 
-  const profile = await loadProfile(profileName, paths);
+  const profile = await loadProfile(resolvedProfile.value, paths);
 
-  const harnessId = options.harness ?? profile.defaultHarness ?? cosplayConfig.default_harness;
-  if (!harnessId) {
-    throw new Error(
-      `No harness specified. Pass -H <harness> or set default_harness in ${profile.profileFile} or ${paths.cosplayFile}`,
-    );
-  }
+  const resolvedHarness = resolveHarnessId({
+    cliHarness: options.harness,
+    projectDefaultHarness: resolvedTarget.project?.default_harness,
+    profileDefaultHarness: profile.defaultHarness,
+    globalDefaultHarness: cosplayConfig.default_harness,
+    cosplayFile: paths.cosplayFile,
+    profileFile: profile.profileFile,
+    projectsFile: paths.projectsFile,
+  });
 
   return {
-    projectRealPath,
+    projectRealPath: resolvedTarget.realPath,
     profile,
-    adapter: getHarnessAdapter(harnessId),
+    adapter: getHarnessAdapter(resolvedHarness.value),
   };
 }
 

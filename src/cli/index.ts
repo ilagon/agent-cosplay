@@ -1,6 +1,10 @@
 #!/usr/bin/env bun
 import { Command } from "commander";
 import pkg from "../../package.json";
+import { registerInitCommand } from "../commands/init.ts";
+import { registerProfileCommand } from "../commands/profile.ts";
+import { registerProjectCommand } from "../commands/project.ts";
+import { registerSkillCommand } from "../commands/skill.ts";
 import { runSession } from "../runtime/launch.ts";
 
 export function splitPassthroughArgs(argv: readonly string[]): {
@@ -25,10 +29,13 @@ export function createProgram(nativeArgs: readonly string[] = []): Command {
     .description("Same agent. Different character.")
     .version(pkg.version);
 
+  registerInitCommand(program);
+  registerProfileCommand(program);
+
   program
     .command("run")
     .description("Launch a harness in a project directory with a profile")
-    .argument("<path>", "Path to the project directory")
+    .argument("<target>", "Project alias or path")
     .option("-p, --profile <profile>", "Profile name")
     .option("-H, --harness <harness>", "Harness ID")
     .action(async (projectPath: string, options: { profile?: string; harness?: string }) => {
@@ -40,6 +47,9 @@ export function createProgram(nativeArgs: readonly string[] = []): Command {
       });
       process.exitCode = result.exitCode;
     });
+
+  registerProjectCommand(program);
+  registerSkillCommand(program);
 
   return program;
 }

@@ -1,0 +1,405 @@
+import { afterEach, describe, expect, test } from "bun:test";
+import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { tmpdir } from "node:os";
+import { join } from "node:path";
+import { parse as parseYaml } from "yaml";
+import { initCosplayConfig } from "../../src/commands/init.ts";
+import {
+  createProfile,
+  editProfile,
+  listProfiles,
+  parseEditorCommand,
+} from "../../src/commands/profile.ts";
+import { loadCosplayConfig, loadProfile } from "../../src/config/load.ts";
+import { resolveCosplayPaths } from "../../src/config/paths.ts";
+
+const tempDirs: string[] = [];
+
+async function makeTempHome(): Promise<string> {
+  const dir = await mkdtemp(join(tmpdir(), "cosplay-init-profile-unit-"));
+  tempDirs.push(dir);
+  return dir;
+}
+
+afterEach(async () => {
+  while (tempDirs.length > 0) {
+    const dir = tempDirs.pop();
+    if (dir) {
+      await rm(dir, { recursive: true, force: true });
+    }
+  }
+});
+
+describe("initCosplayConfig", () => {
+  test("creates the full config skeleton on first run with valid cosplay.yaml and .gitignore excluding projects.yaml", async () => {
+    const homeDir = await makeTempHome();
+    const paths = resolveCosplayPaths({}, homeDir);
+
+    const result = await initCosplayConfig(paths);
+
+    expect(result.configDir).toBe(paths.configDir);
+    expect(result.skipped).toEqual([]);
+    expect(result.created).toEqual([
+      paths.cosplayFile,
+      paths.commonInstructionsFile,
+      paths.profilesDir,
+      join(paths.configDir, "projects.example.yaml"),
+      join(paths.configDir, ".gitignore"),
+    ]);
+
+    // cosplay.yaml parses and validates against CosplayConfigSchema
+    const cosplayConfig = await loadCosplayConfig(paths.cosplayFile);
+    expect(cosplayConfig).toEqual({
+      schema_version: 1,
+      skills: [],
+    });
+
+    // Common AGENTS.md exists and is non-empty
+    const commonAgents = await readFile(paths.commonInstructionsFile, "utf8");
+    expect(commonAgents.length).toBeGreaterThan(0);
+
+    // profiles/ is a directory
+    const profilesStat = await stat(paths.profilesDir);
+    expect(profilesStat.isDirectory()).toBe(true);
+
+    // projects.example.yaml is valid YAML with schema_version: 1 and projects map
+    const exampleRaw = await readFile(join(paths.configDir, "projects.example.yaml"), "utf8");
+    const exampleParsed = parseYaml(exampleRaw) as { schema_version: number; projects: Record<string, unknown> };
+    expect(exampleParsed.schema_version).toBe(1);
+    expect(typeof exampleParsed.projects).toBe("object");
+    expect(Object.keys(exampleParsed.projects).length).toBeGreaterThan(0);
+
+    // .gitignore excludes projects.yaml
+    const gitignore = await readFile(join(paths.configDir, ".gitignore"), "utf8");
+    expect(gitignore.split(/\r?\n/).map((line) => line.trim())).toContain("projects.yaml");
+
+    // No leftover temp files in configDir
+    const entries = await readdir(paths.configDir);
+    expect(entries.filter((name) => name.endsWith(".tmp"))).toEqual([]);
+  });
+
+  test("second run is idempotent: creates only missing files and leaves existing user files byte-identical", async () => {
+    const homeDir = await makeTempHome();
+    const paths = resolveCosplayPaths({}, homeDir);
+
+    await initCosplayConfig(paths);
+
+    // Customize existing user files with arbitrary bytes/whitespace/comments
+    const customCosplayBytes = Buffer.from(
+      "# user custom header\nschema_version: 1\ndefault_profile: coding\n# trailing comment\n",
+      "utf8",
+    );
+    const customAgentsBytes = Buffer.from("# My custom instructions\r\nKeep CRLF\r\n", "utf8");
+    const customGitignoreBytes = Buffer.from("projects.yaml\n*.secret\n", "utf8");
+
+    await writeFile(paths.cosplayFile, customCosplayBytes);
+    await writeFile(paths.commonInstructionsFile, customAgentsBytes);
+    await writeFile(join(paths.configDir, ".gitignore"), customGitignoreBytes);
+
+    // Delete one scaffolded file to verify init recreates missing files only
+    const projectsExamplePath = join(paths.configDir, "projects.example.yaml");
+    await rm(projectsExamplePath);
+
+    const second = await initCosplayConfig(paths);
+
+    expect(second.created).toEqual([projectsExamplePath]);
+    expect(second.skipped).toEqual([
+      paths.cosplayFile,
+      paths.commonInstructionsFile,
+      paths.profilesDir,
+      join(paths.configDir, ".gitignore"),
+    ]);
+
+    expect(await readFile(paths.cosplayFile)).toEqual(customCosplayBytes);
+    expect(await readFile(paths.commonInstructionsFile)).toEqual(customAgentsBytes);
+    expect(await readFile(join(paths.configDir, ".gitignore"))).toEqual(customGitignoreBytes);
+    expect((await readFile(projectsExamplePath, "utf8")).length).toBeGreaterThan(0);
+
+    // Third run creates nothing at all
+    const third = await initCosplayConfig(paths);
+    expect(third.created).toEqual([]);
+    expect(third.skipped).toHaveLength(5);
+  });
+
+  test("fails cleanly if a required file path is occupied by a directory or profiles path is a file", async () => {
+    const homeDir = await makeTempHome();
+    const paths = resolveCosplayPaths({}, homeDir);
+    await mkdir(paths.configDir, { recursive: true });
+    await writeFile(paths.profilesDir, "not a directory\n");
+
+    await expect(initCosplayConfig(paths)).rejects.toThrow(paths.profilesDir);
+
+    const homeDir2 = await makeTempHome();
+    const paths2 = resolveCosplayPaths({}, homeDir2);
+    await mkdir(paths2.cosplayFile, { recursive: true });
+
+    await expect(initCosplayConfig(paths2)).rejects.toThrow(paths2.cosplayFile);
+  });
+});
+
+describe("createProfile", () => {
+  test("scaffolds profile.yaml and AGENTS.md atomically and loads cleanly via loadProfile", async () => {
+    const homeDir = await makeTempHome();
+    const paths = resolveCosplayPaths({}, homeDir);
+    await initCosplayConfig(paths);
+
+    const created = await createProfile({
+      name: "game-dev",
+      description: "Game development: prototypes & shaders",
+      defaultHarness: "fake",
+      paths,
+    });
+
+    expect(created.name).toBe("game-dev");
+    expect(created.profileDir).toBe(join(paths.profilesDir, "game-dev"));
+    expect(created.profileFile).toBe(join(paths.profilesDir, "game-dev", "profile.yaml"));
+    expect(created.instructionsFile).toBe(join(paths.profilesDir, "game-dev", "AGENTS.md"));
+
+    const loaded = await loadProfile("game-dev", paths);
+    expect(loaded.name).toBe("game-dev");
+    expect(loaded.description).toBe("Game development: prototypes & shaders");
+    expect(loaded.defaultHarness).toBe("fake");
+    expect(loaded.instructionsPath).toBe(created.instructionsFile);
+    expect(loaded.instructionsContent).toContain("game-dev");
+    expect(loaded.skills).toEqual([]);
+
+    // No leftover temporary files
+    const entries = await readdir(created.profileDir);
+    expect(entries.filter((e) => e.endsWith(".tmp"))).toEqual([]);
+  });
+
+  test("refuses existing profile names without modifying existing files", async () => {
+    const homeDir = await makeTempHome();
+    const paths = resolveCosplayPaths({}, homeDir);
+    await initCosplayConfig(paths);
+
+    const created = await createProfile({ name: "coding", paths });
+    const customYaml = Buffer.from("schema_version: 1\nname: coding\ndescription: keep-me\n", "utf8");
+    const customAgents = Buffer.from("# Custom Coding\nDo not touch\n", "utf8");
+    await writeFile(created.profileFile, customYaml);
+    await writeFile(created.instructionsFile, customAgents);
+
+    await expect(createProfile({ name: "coding", paths })).rejects.toThrow(/already exists/i);
+
+    expect(await readFile(created.profileFile)).toEqual(customYaml);
+    expect(await readFile(created.instructionsFile)).toEqual(customAgents);
+  });
+
+  test("refuses invalid and path traversal profile names without creating directories", async () => {
+    const homeDir = await makeTempHome();
+    const paths = resolveCosplayPaths({}, homeDir);
+    await initCosplayConfig(paths);
+
+    const invalidNames = [
+      "",
+      ".",
+      "..",
+      "../escape",
+      "../../etc",
+      "a/b",
+      "a\\b",
+      "foo..bar",
+      ".hidden",
+      "-leading-dash",
+      "has space",
+      "bad\0null",
+    ];
+
+    for (const bad of invalidNames) {
+      await expect(createProfile({ name: bad, paths })).rejects.toThrow(/invalid profile name/i);
+    }
+
+    expect(await readdir(paths.profilesDir)).toEqual([]);
+  });
+});
+
+describe("listProfiles", () => {
+  test("returns empty array when profiles directory does not exist or has no profiles", async () => {
+    const homeDir = await makeTempHome();
+    const paths = resolveCosplayPaths({}, homeDir);
+
+    expect(await listProfiles(paths)).toEqual([]);
+
+    await initCosplayConfig(paths);
+    expect(await listProfiles(paths)).toEqual([]);
+  });
+
+  test("returns deterministically sorted profile summaries with default_profile marked", async () => {
+    const homeDir = await makeTempHome();
+    const paths = resolveCosplayPaths({}, homeDir);
+    await initCosplayConfig(paths);
+
+    await writeFile(
+      paths.cosplayFile,
+      "schema_version: 1\ndefault_profile: coding\ndefault_harness: fake\nskills: []\n",
+    );
+
+    await createProfile({
+      name: "marketing",
+      description: "Campaign copy and SEO",
+      paths,
+    });
+    await createProfile({
+      name: "coding",
+      description: "General software engineering",
+      defaultHarness: "claude",
+      paths,
+    });
+    await createProfile({
+      name: "alpha",
+      paths,
+    });
+
+    // Stray file and hidden directory should not break listing
+    await writeFile(join(paths.profilesDir, ".DS_Store"), "junk");
+    await mkdir(join(paths.profilesDir, ".hidden-dir"));
+
+    const listed = await listProfiles(paths);
+    expect(listed.map((p) => p.name)).toEqual(["alpha", "coding", "marketing"]);
+
+    expect(listed[0]).toEqual({
+      name: "alpha",
+      instructions_path: join(paths.profilesDir, "alpha", "AGENTS.md"),
+      skills: [],
+      profile_file: join(paths.profilesDir, "alpha", "profile.yaml"),
+      is_default: false,
+    });
+
+    expect(listed[1]).toEqual({
+      name: "coding",
+      description: "General software engineering",
+      default_harness: "claude",
+      instructions_path: join(paths.profilesDir, "coding", "AGENTS.md"),
+      skills: [],
+      profile_file: join(paths.profilesDir, "coding", "profile.yaml"),
+      is_default: true,
+    });
+
+    expect(listed[2]).toEqual({
+      name: "marketing",
+      description: "Campaign copy and SEO",
+      instructions_path: join(paths.profilesDir, "marketing", "AGENTS.md"),
+      skills: [],
+      profile_file: join(paths.profilesDir, "marketing", "profile.yaml"),
+      is_default: false,
+    });
+  });
+
+  test("fails with actionable error when a profile or cosplay.yaml has invalid YAML", async () => {
+    const homeDir = await makeTempHome();
+    const paths = resolveCosplayPaths({}, homeDir);
+    await initCosplayConfig(paths);
+    const created = await createProfile({ name: "broken", paths });
+    await writeFile(created.profileFile, "schema_version: [unterminated\n");
+
+    await expect(listProfiles(paths)).rejects.toThrow(created.profileFile);
+
+    await writeFile(created.profileFile, "schema_version: 1\nname: broken\n");
+    await writeFile(paths.cosplayFile, "schema_version: 99\n");
+
+    await expect(listProfiles(paths)).rejects.toThrow(paths.cosplayFile);
+  });
+});
+
+describe("parseEditorCommand", () => {
+  test("splits command and arguments with quotes without shell expansion", () => {
+    expect(parseEditorCommand("code --wait")).toEqual({
+      command: "code",
+      args: ["--wait"],
+    });
+    expect(parseEditorCommand('"/Applications/My Editor/bin/ed" --wait -n')).toEqual({
+      command: "/Applications/My Editor/bin/ed",
+      args: ["--wait", "-n"],
+    });
+    expect(parseEditorCommand("'/tmp/my editor' '$HOME'")).toEqual({
+      command: "/tmp/my editor",
+      args: ["$HOME"],
+    });
+  });
+
+  test("rejects empty strings and unterminated quotes", () => {
+    expect(() => parseEditorCommand("")).toThrow(/editor/i);
+    expect(() => parseEditorCommand("   ")).toThrow(/editor/i);
+    expect(() => parseEditorCommand('code "--wait')).toThrow(/unterminated/i);
+    expect(() => parseEditorCommand("code '--wait")).toThrow(/unterminated/i);
+  });
+});
+
+describe("editProfile", () => {
+  test("rejects invalid/traversal names, missing profiles, missing EDITOR, and terminal editors in non-TTY mode", async () => {
+    const homeDir = await makeTempHome();
+    const paths = resolveCosplayPaths({}, homeDir);
+    await initCosplayConfig(paths);
+    await createProfile({ name: "coding", paths });
+
+    await expect(
+      editProfile({ name: "../escape", paths, env: { EDITOR: "true" } }),
+    ).rejects.toThrow(/invalid profile name/i);
+
+    await expect(
+      editProfile({ name: "missing", paths, env: { EDITOR: "true" } }),
+    ).rejects.toThrow(/does not exist/i);
+
+    await expect(
+      editProfile({ name: "coding", paths, env: {} }),
+    ).rejects.toThrow(/EDITOR/);
+
+    await expect(
+      editProfile({ name: "coding", paths, env: { EDITOR: "", VISUAL: "vi" } }),
+    ).rejects.toThrow(/EDITOR/);
+
+    await expect(
+      editProfile({ name: "coding", paths, env: { EDITOR: "vim" }, isTTY: false }),
+    ).rejects.toThrow(/non-interactive|TTY/i);
+
+    await expect(
+      editProfile({
+        name: "coding",
+        paths,
+        env: { PATH: process.env.PATH, EDITOR: "definitely-not-a-real-editor-binary-xyz" },
+        isTTY: true,
+      }),
+    ).rejects.toThrow(/definitely-not-a-real-editor-binary-xyz/);
+  });
+
+  test("launches $EDITOR with the profile.yaml path, preserves edits, and propagates nonzero exit codes", async () => {
+    const homeDir = await makeTempHome();
+    const paths = resolveCosplayPaths({}, homeDir);
+    await initCosplayConfig(paths);
+    const created = await createProfile({ name: "coding", paths });
+
+    const editorScript = join(homeDir, "fake-editor.ts");
+    await writeFile(
+      editorScript,
+      [
+        'import { readFileSync, writeFileSync } from "node:fs";',
+        "const target = process.argv[2];",
+        'if (!target) process.exit(2);',
+        'if (process.env.FAKE_EDITOR_EXIT) process.exit(Number(process.env.FAKE_EDITOR_EXIT));',
+        'const content = readFileSync(target, "utf8");',
+        'writeFileSync(target, `${content}description: Updated via editor\\n`, "utf8");',
+      ].join("\n"),
+    );
+
+    const editorCmd = `"${process.execPath}" "${editorScript}"`;
+    const ok = await editProfile({
+      name: "coding",
+      paths,
+      env: { PATH: process.env.PATH, EDITOR: editorCmd },
+      isTTY: false,
+    });
+
+    expect(ok.exitCode).toBe(0);
+    expect(ok.targetFile).toBe(created.profileFile);
+    const loaded = await loadProfile("coding", paths);
+    expect(loaded.description).toBe("Updated via editor");
+
+    const failed = await editProfile({
+      name: "coding",
+      paths,
+      env: { PATH: process.env.PATH, EDITOR: editorCmd, FAKE_EDITOR_EXIT: "3" },
+      isTTY: false,
+    });
+    expect(failed.exitCode).toBe(3);
+  });
+});
