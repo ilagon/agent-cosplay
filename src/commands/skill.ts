@@ -48,6 +48,33 @@ function formatGlobalPreImportNotice(items: readonly LocalSkillPreImportInfo[]):
   return `${lines.join("\n")}\n`;
 }
 
+function formatImportedSkillJson(item: {
+  readonly status: string;
+  readonly id: string;
+  readonly package: string;
+  readonly name: string;
+  readonly description: string;
+  readonly source: string;
+  readonly revision: string;
+  readonly integrity: string;
+  readonly registryPath: string;
+  readonly executableScripts: readonly string[];
+}) {
+  return {
+    status: item.status,
+    id: item.id,
+    package: item.package,
+    name: item.name,
+    description: item.description,
+    source: item.source,
+    revision: item.revision,
+    integrity: item.integrity,
+    registry_path: item.registryPath,
+    has_executable_scripts: item.executableScripts.length > 0,
+    executable_scripts: item.executableScripts,
+  };
+}
+
 function formatGlobalImportHuman(result: ImportGlobalSkillsResult): string {
   if (result.skills.length === 0) {
     return `No unmanaged skills found in ${result.agentsSkillsDir}.\n`;
@@ -70,7 +97,7 @@ function formatGlobalImportHuman(result: ImportGlobalSkillsResult): string {
     `Summary: ${result.summary.imported} imported, ${result.summary.updated} updated, ${result.summary.skipped} skipped (${result.summary.total} total)`,
   );
   lines.push("");
-  lines.push("Native global folders now safe to remove (Cosplay never deletes them):");
+  lines.push("Unmanaged skill folders in ~/.agents/skills now safe to remove (Cosplay never deletes them):");
   for (const item of result.removalReport) {
     lines.push(`  - ${item.folder}  ->  ${item.id}`);
   }
@@ -189,20 +216,10 @@ export function registerSkillCommand(program: Command): void {
                 summary: result.summary,
                 warnings: result.warnings,
                 skills: result.skills.map((s) => ({
-                  status: s.status,
-                  id: s.id,
-                  package: s.package,
-                  name: s.name,
-                  description: s.description,
+                  ...formatImportedSkillJson(s),
                   folder: s.folder,
                   folder_name: s.folderName,
-                  source: s.source,
                   ...(s.lockSource !== undefined ? { lock_source: s.lockSource } : {}),
-                  revision: s.revision,
-                  integrity: s.integrity,
-                  registry_path: s.registryPath,
-                  has_executable_scripts: s.executableScripts.length > 0,
-                  executable_scripts: s.executableScripts,
                 })),
                 removal_report: result.removalReport,
               },
@@ -230,25 +247,7 @@ export function registerSkillCommand(program: Command): void {
       });
 
       if (options.json) {
-        process.stdout.write(
-          `${JSON.stringify(
-            {
-              status: result.status,
-              id: result.id,
-              package: result.package,
-              name: result.name,
-              description: result.description,
-              source: result.source,
-              revision: result.revision,
-              integrity: result.integrity,
-              registry_path: result.registryPath,
-              has_executable_scripts: result.executableScripts.length > 0,
-              executable_scripts: result.executableScripts,
-            },
-            null,
-            2,
-          )}\n`,
-        );
+        process.stdout.write(`${JSON.stringify(formatImportedSkillJson(result), null, 2)}\n`);
         return;
       }
 

@@ -28,7 +28,7 @@ export type GlobalImportWarningCode =
   | "SKILL_LOCK_UNREADABLE"
   | "SKILL_LOCK_INVALID"
   | "SKILL_LOCK_SOURCE_FALLBACK"
-  | "GLOBAL_SKILLS_DIR_MISSING"
+  | "UNMANAGED_SKILLS_DIR_MISSING"
   | "NON_SKILL_ENTRY_SKIPPED";
 
 export interface GlobalImportWarning {
@@ -279,7 +279,7 @@ async function readNativeSkillLock(skillLockPath: string): Promise<{
   };
 }
 
-interface DiscoveredGlobalSkill {
+interface DiscoveredUnmanagedSkill {
   readonly folderName: string;
   readonly folderPath: string;
 }
@@ -288,7 +288,7 @@ async function discoverNativeSkillFolders(
   agentsSkillsDir: string,
 ): Promise<{
   readonly dirExists: boolean;
-  readonly folders: readonly DiscoveredGlobalSkill[];
+  readonly folders: readonly DiscoveredUnmanagedSkill[];
   readonly warnings: GlobalImportWarning[];
 }> {
   let rootStat;
@@ -301,8 +301,8 @@ async function discoverNativeSkillFolders(
         folders: [],
         warnings: [
           {
-            code: "GLOBAL_SKILLS_DIR_MISSING",
-            message: `Native global skills directory not found at ${agentsSkillsDir}; nothing to import.`,
+            code: "UNMANAGED_SKILLS_DIR_MISSING",
+            message: `Unmanaged skills directory not found at ${agentsSkillsDir}; nothing to import.`,
             path: agentsSkillsDir,
           },
         ],
@@ -313,13 +313,13 @@ async function discoverNativeSkillFolders(
 
   if (!rootStat.isDirectory()) {
     throw new SkillValidationError(
-      `Native global skills path is not a directory: ${agentsSkillsDir}`,
+      `Unmanaged skills path is not a directory: ${agentsSkillsDir}`,
       agentsSkillsDir,
     );
   }
 
   const names = (await readdir(agentsSkillsDir)).sort(compareCodePoints);
-  const folders: DiscoveredGlobalSkill[] = [];
+  const folders: DiscoveredUnmanagedSkill[] = [];
   const warnings: GlobalImportWarning[] = [];
 
   for (const folderName of names) {
@@ -380,7 +380,6 @@ async function discoverNativeSkillFolders(
 
 interface PreparedGlobalSkill {
   readonly action: "import" | "update" | "skip";
-  readonly needsRegistryRepair: boolean;
   readonly qualifiedId: string;
   readonly packageId: string;
   readonly visibleName: string;
@@ -391,6 +390,69 @@ interface PreparedGlobalSkill {
   readonly revision: string;
   readonly registryPath: string;
   readonly inspection: SkillDirectoryInspection;
+}
+
+function buildGlobalImportSummaryAndItems(prepared: readonly PreparedGlobalSkill[]): {
+  readonly skills: readonly GlobalImportedSkillItem[];
+  readonly removalReport: readonly GlobalRemovalReportItem[];
+  readonly summary: ImportGlobalSkillsResult["summary"];
+} {
+  let imported = 0;
+  let updated = 0;
+  let skipped = 0;
+  const skills: GlobalImportedSkillItem[] = [];
+  const removalReport: GlobalRemovalReportItem[] = [];
+
+  for (const item of prepared) {
+    const status: GlobalImportedSkillItem["status"] =
+      item.action === "import"
+        ? "imported"
+        : item.action === "update"
+          ? "updated"
+          : "skipped";
+
+    if (status === "imported") {
+      imported += 1;
+    } else if (status === "updated") {
+      updated += 1;
+    } else {
+      skipped += 1;
+    }
+
+    skills.push({
+      status,
+      id: item.qualifiedId,
+      package: item.packageId,
+      name: item.visibleName,
+      description: item.inspection.frontmatter.description,
+      folder: item.folderPath,
+      folderName: item.folderName,
+      source: item.source,
+      ...(item.lockSource !== undefined ? { lockSource: item.lockSource } : {}),
+      revision: item.revision,
+      integrity: item.inspection.integrity,
+      registryPath: item.registryPath,
+      executableScripts: item.inspection.executableScripts,
+    });
+
+    removalReport.push({
+      folder: item.folderPath,
+      id: item.qualifiedId,
+      package: item.packageId,
+      status,
+    });
+  }
+
+  return {
+    skills,
+    removalReport,
+    summary: {
+      total: skills.length,
+      imported,
+      updated,
+      skipped,
+    },
+  };
 }
 
 export async function importGlobalSkills(
@@ -478,13 +540,9 @@ export async function importGlobalSkills(
         qualifiedId,
         existingEntry.revision,
       );
-      const existsDir = await stat(existingRevisionDir)
-        .then((st) => st.isDirectory())
-        .catch(() => false);
 
       prepared.push({
         action: "skip",
-        needsRegistryRepair: !existsDir,
         qualifiedId,
         packageId,
         visibleName,
@@ -508,7 +566,6 @@ export async function importGlobalSkills(
 
     prepared.push({
       action: existingEntry !== undefined ? "update" : "import",
-      needsRegistryRepair: true,
       qualifiedId,
       packageId,
       visibleName,
@@ -539,11 +596,8 @@ export async function importGlobalSkills(
     await options.onBeforeImport(preImportItems);
   }
 
-  // Phase 2: publish immutable registry revisions atomically.
+  // Phase 2: publish immutable registry revisions atomically (and verify integrity of skipped revisions).
   for (const item of prepared) {
-    if (item.action === "skip" && !item.needsRegistryRepair) {
-      continue;
-    }
     await publishImmutableRevision(
       item.inspection.entries,
       item.inspection.integrity,
@@ -574,52 +628,7 @@ export async function importGlobalSkills(
     });
   }
 
-  let importedCount = 0;
-  let updatedCount = 0;
-  let skippedCount = 0;
-
-  const skills: GlobalImportedSkillItem[] = [];
-  const removalReport: GlobalRemovalReportItem[] = [];
-
-  for (const item of prepared) {
-    const status: GlobalImportedSkillItem["status"] =
-      item.action === "import"
-        ? "imported"
-        : item.action === "update"
-          ? "updated"
-          : "skipped";
-
-    if (status === "imported") {
-      importedCount += 1;
-    } else if (status === "updated") {
-      updatedCount += 1;
-    } else {
-      skippedCount += 1;
-    }
-
-    skills.push({
-      status,
-      id: item.qualifiedId,
-      package: item.packageId,
-      name: item.visibleName,
-      description: item.inspection.frontmatter.description,
-      folder: item.folderPath,
-      folderName: item.folderName,
-      source: item.source,
-      ...(item.lockSource !== undefined ? { lockSource: item.lockSource } : {}),
-      revision: item.revision,
-      integrity: item.inspection.integrity,
-      registryPath: item.registryPath,
-      executableScripts: item.inspection.executableScripts,
-    });
-
-    removalReport.push({
-      folder: item.folderPath,
-      id: item.qualifiedId,
-      package: item.packageId,
-      status,
-    });
-  }
+  const { skills, removalReport, summary } = buildGlobalImportSummaryAndItems(prepared);
 
   return {
     agentsSkillsDir,
@@ -628,11 +637,6 @@ export async function importGlobalSkills(
     skills,
     removalReport,
     warnings,
-    summary: {
-      total: skills.length,
-      imported: importedCount,
-      updated: updatedCount,
-      skipped: skippedCount,
-    },
+    summary,
   };
 }

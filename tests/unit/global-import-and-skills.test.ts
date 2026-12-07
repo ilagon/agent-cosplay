@@ -339,12 +339,23 @@ describe("importGlobalSkills", () => {
     expect(await readFile(paths.skillsLockFile, "utf8")).toBe(lockBeforeUnsafe);
     await rm(evilDir, { recursive: true, force: true });
 
+    // Tampering with an already-registered skill's registry directory must fail integrity check rather than silently skipping
+    const tddRegistryDir = first.skills.find((s) => s.id === "mattpocock/skills/tdd")!.registryPath;
+    const originalTddSkillMd = await readFile(join(tddRegistryDir, "SKILL.md"), "utf8");
+    await writeFile(
+      join(tddRegistryDir, "SKILL.md"),
+      "---\nname: tdd\ndescription: Tampered copy\n---\n# tampered\n",
+      "utf8",
+    );
+    await expect(importGlobalSkills(paths)).rejects.toThrow(/integrity verification/i);
+    await writeFile(join(tddRegistryDir, "SKILL.md"), originalTddSkillMd, "utf8");
+
     // Missing ~/.agents/skills returns clean empty result with warning
     const emptyEnv = await makeEnv();
     const missingDirRes = await importGlobalSkills(emptyEnv.paths);
     expect(missingDirRes.skills).toEqual([]);
     expect(missingDirRes.removalReport).toEqual([]);
-    expect(missingDirRes.warnings.some((w) => w.code === "GLOBAL_SKILLS_DIR_MISSING")).toBe(true);
+    expect(missingDirRes.warnings.some((w) => w.code === "UNMANAGED_SKILLS_DIR_MISSING")).toBe(true);
     expect(await stat(emptyEnv.paths.skillsLockFile).then(() => true).catch(() => false)).toBe(false);
   });
 });
