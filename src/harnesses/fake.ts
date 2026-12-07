@@ -39,7 +39,11 @@ export class FakeHarnessAdapter implements HarnessAdapter {
       ...context.env,
       COSPLAY_SESSION_ID: context.sessionId,
       COSPLAY_PROFILE: context.profile.name,
+      COSPLAY_PROFILE_SNAPSHOT_HASH: context.environment.profileSnapshotHash,
+      COSPLAY_ENVIRONMENT_DIR: context.environment.environmentDir,
+      COSPLAY_ENVIRONMENT_CACHE_KEY: context.environment.cacheKey,
       COSPLAY_RUNTIME_DIR: context.runtimeDir,
+      COSPLAY_SKILLS_DIR: context.skillsDir,
       ...(context.instructionsFile !== undefined
         ? { COSPLAY_INSTRUCTIONS_FILE: context.instructionsFile }
         : {}),

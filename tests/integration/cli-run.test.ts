@@ -196,7 +196,8 @@ describe("cosplay run with fake harness", () => {
     expect(record.env.SAFE_MARKER).toBe("visible-value");
 
     const compiledInstructions = await readFile(record.instructionsFile, "utf8");
-    expect(compiledInstructions).toBe("# Coding\nPROFILE_MARKER_222\n");
+    expect(compiledInstructions).toContain('<!-- cosplay:provenance source="profile" profile="coding"');
+    expect(compiledInstructions).toContain("# Coding\nPROFILE_MARKER_222\n");
 
     const gitStatus = await runCmd(["git", "status", "--porcelain"], {
       cwd: fixture.projectDir,
@@ -340,6 +341,11 @@ describe("session manifest, exit codes, and signal forwarding", () => {
     expect(manifest.status).toBe("completed");
     expect(manifest.exit_code).toBe(0);
     expect(manifest.profile).toBe("coding");
+    expect(typeof manifest.profile_snapshot_hash).toBe("string");
+    expect(String(manifest.profile_snapshot_hash)).toMatch(/^sha256:[a-f0-9]{64}$/);
+    expect(manifest.skills).toEqual([]);
+    expect(typeof manifest.environment_path).toBe("string");
+    expect(String(manifest.environment_cache_key)).toMatch(/^sha256:[a-f0-9]{64}$/);
     expect(manifest.project_real_path).toBe(fixture.projectRealPath);
     expect(manifest.harness_id).toBe("fake");
     expect(manifest.runtime_path).toBe(join(sessionsDir, sessionId, "runtime"));

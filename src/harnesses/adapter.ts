@@ -1,4 +1,5 @@
 import type { LoadedProfile } from "../config/load.ts";
+import type { CompiledEnvironment, MaterializedSkill } from "../runtime/compiler.ts";
 import type { EnvMap, SessionManifest } from "../types.ts";
 
 export interface HarnessInstallation {
@@ -25,7 +26,10 @@ export interface LaunchContext {
   readonly profile: LoadedProfile;
   readonly projectRealPath: string;
   readonly runtimeDir: string;
+  readonly environment: CompiledEnvironment;
   readonly instructionsFile?: string;
+  readonly skillsDir: string;
+  readonly skills: readonly MaterializedSkill[];
   readonly nativeArgs: readonly string[];
   readonly env: EnvMap;
 }
