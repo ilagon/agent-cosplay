@@ -1,9 +1,12 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
+import { pathToFileURL } from "node:url";
 import { loadYamlWithSchema } from "../../src/config/load.ts";
 import { ProjectsConfigSchema } from "../../src/projects/registry.ts";
+import { loadSkillsLock } from "../../src/skills/lockfile.ts";
+import type { SessionManifest } from "../../src/types.ts";
 
 const CLI_ENTRY = resolve(import.meta.dir, "../../src/cli/index.ts");
 const tempDirs: string[] = [];
@@ -159,5 +162,253 @@ describe("cross-feature CLI workflow (Issues 04, 05, 06)", () => {
     expect(record.instructionsFile).toBeDefined();
     const compiledInstructions = await readFile(record.instructionsFile!, "utf8");
     expect(compiledInstructions).toContain("# dev");
+  });
+});
+
+async function runGit(args: string[], cwd: string): Promise<string> {
+  const proc = Bun.spawn(["git", ...args], {
+    cwd,
+    env: {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: cwd,
+      GIT_AUTHOR_NAME: "Test Author",
+      GIT_AUTHOR_EMAIL: "test@example.com",
+      GIT_COMMITTER_NAME: "Test Committer",
+      GIT_COMMITTER_EMAIL: "test@example.com",
+      GIT_TERMINAL_PROMPT: "0",
+    },
+    stdin: "ignore",
+    stdout: "pipe",
+    stderr: "pipe",
+  });
+  const [stdout, stderr, exitCode] = await Promise.all([
+    new Response(proc.stdout).text(),
+    new Response(proc.stderr).text(),
+    proc.exited,
+  ]);
+  if (exitCode !== 0) {
+    throw new Error(`git ${args.join(" ")} failed (${exitCode}): ${stderr}`);
+  }
+  return stdout.trim();
+}
+
+describe("cross-feature CLI workflow (Issues 07 + 08)", () => {
+  test("skill install (Git) -> skill enable/disable across two profiles -> cosplay run delivers distinct compiled instructions, skills, and manifests", async () => {
+    const root = await makeTempDir();
+    const homeDir = join(root, "home");
+    const xdgDataHome = join(homeDir, ".local", "share");
+    const projectDir = join(root, "workspace-app");
+    const codingRecordPath = join(root, "fake-coding.json");
+    const marketingRecordPath = join(root, "fake-marketing.json");
+    const canaryMarker = join(root, "install-script-canary.txt");
+
+    await mkdir(homeDir, { recursive: true });
+    await mkdir(projectDir, { recursive: true });
+
+    // Create a local multi-skill Git fixture repo (acme/suite) with two skills
+    const repoDir = join(root, "acme", "suite");
+    await mkdir(join(repoDir, "skills", "tdd", "scripts"), { recursive: true });
+    await mkdir(join(repoDir, "skills", "copywriting", "references"), { recursive: true });
+
+    await writeFile(
+      join(repoDir, "skills", "tdd", "SKILL.md"),
+      [
+        "---",
+        "name: tdd",
+        "description: Red-green-refactor workflow",
+        "---",
+        "",
+        "# TDD Skill",
+        "Write a failing test first.",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await writeFile(
+      join(repoDir, "skills", "tdd", "scripts", "setup.sh"),
+      `#!/usr/bin/env bash\necho executed > ${JSON.stringify(canaryMarker)}\n`,
+      "utf8",
+    );
+    await chmod(join(repoDir, "skills", "tdd", "scripts", "setup.sh"), 0o755);
+
+    await writeFile(
+      join(repoDir, "skills", "copywriting", "SKILL.md"),
+      [
+        "---",
+        "name: copywriting",
+        "description: Clear product messaging",
+        "---",
+        "",
+        "# Copywriting Skill",
+        "Lead with user value.",
+        "",
+      ].join("\n"),
+      "utf8",
+    );
+    await writeFile(
+      join(repoDir, "skills", "copywriting", "references", "tone.md"),
+      "Concise and direct.\n",
+      "utf8",
+    );
+
+    await runGit(["init", "-b", "main"], repoDir);
+    await runGit(["add", "."], repoDir);
+    await runGit(["commit", "-m", "initial suite skills"], repoDir);
+    const commitSha = await runGit(["rev-parse", "HEAD"], repoDir);
+    const repoUrl = pathToFileURL(repoDir).href;
+
+    const baseEnv: Record<string, string> = {
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+      HOME: homeDir,
+      XDG_DATA_HOME: xdgDataHome,
+    };
+
+    // 1. Init, write common instructions, create two profiles with distinct instructions, register project
+    expect((await runCli(["init"], { env: baseEnv })).exitCode).toBe(0);
+    await writeFile(
+      join(homeDir, ".cosplay", "AGENTS.md"),
+      "# Common Rules\nSHARED_MARKER_V01\n",
+      "utf8",
+    );
+
+    expect(
+      (await runCli(["profile", "create", "coding", "-H", "fake"], { env: baseEnv })).exitCode,
+    ).toBe(0);
+    expect(
+      (await runCli(["profile", "create", "marketing", "-H", "fake"], { env: baseEnv })).exitCode,
+    ).toBe(0);
+
+    await writeFile(
+      join(homeDir, ".cosplay", "profiles", "coding", "AGENTS.md"),
+      "# Coding Profile\nCODING_ONLY_DIRECTIVE\n",
+      "utf8",
+    );
+    await writeFile(
+      join(homeDir, ".cosplay", "profiles", "marketing", "AGENTS.md"),
+      "# Marketing Profile\nMARKETING_ONLY_DIRECTIVE\n",
+      "utf8",
+    );
+
+    expect(
+      (await runCli(["project", "add", projectDir, "--name", "demo"], { env: baseEnv })).exitCode,
+    ).toBe(0);
+
+    // 2. Install multi-skill Git repo (never executes scripts, installs both skills under acme/suite)
+    const installRes = await runCli(["skill", "install", repoUrl], { env: baseEnv });
+    expect(installRes.exitCode).toBe(0);
+    expect(installRes.stdout).toContain(commitSha);
+    expect(installRes.stdout).toContain("scripts/setup.sh");
+    expect(await stat(canaryMarker).then(() => true).catch(() => false)).toBe(false);
+
+    const lock = await loadSkillsLock(join(homeDir, ".cosplay", "skills.lock.yaml"));
+    const tddLock = lock.skills["acme/suite/tdd"];
+    const copyLock = lock.skills["acme/suite/copywriting"];
+    expect(tddLock?.revision).toBe(commitSha);
+    expect(copyLock?.revision).toBe(commitSha);
+
+    // 3. Enable package in coding, enable single skill in marketing, then disable copywriting in coding
+    expect(
+      (await runCli(["skill", "enable", "acme/suite", "-p", "coding"], { env: baseEnv })).exitCode,
+    ).toBe(0);
+    expect(
+      (
+        await runCli(["skill", "enable", "acme/suite/copywriting", "-p", "marketing"], {
+          env: baseEnv,
+        })
+      ).exitCode,
+    ).toBe(0);
+    expect(
+      (
+        await runCli(["skill", "disable", "acme/suite/copywriting", "-p", "coding"], {
+          env: baseEnv,
+        })
+      ).exitCode,
+    ).toBe(0);
+
+    // 4. Launch both profiles against fake harness
+    const codingRun = await runCli(["run", "demo", "-p", "coding"], {
+      cwd: root,
+      env: { ...baseEnv, COSPLAY_FAKE_HARNESS_RECORD: codingRecordPath },
+    });
+    expect(codingRun.exitCode).toBe(0);
+
+    const marketingRun = await runCli(["run", "demo", "-p", "marketing"], {
+      cwd: root,
+      env: { ...baseEnv, COSPLAY_FAKE_HARNESS_RECORD: marketingRecordPath },
+    });
+    expect(marketingRun.exitCode).toBe(0);
+
+    interface FakeRecord {
+      cwd: string;
+      env: Record<string, string>;
+      environmentDir: string;
+      instructionsContent: string;
+      skills: Array<{ visibleName: string; hasSkillMd: boolean }>;
+    }
+
+    const codingRecord = JSON.parse(await readFile(codingRecordPath, "utf8")) as FakeRecord;
+    const marketingRecord = JSON.parse(await readFile(marketingRecordPath, "utf8")) as FakeRecord;
+    const projectReal = await realpath(projectDir);
+
+    // Coding profile got common + coding instructions and ONLY `tdd`
+    expect(codingRecord.cwd).toBe(projectReal);
+    expect(codingRecord.instructionsContent).toContain("SHARED_MARKER_V01");
+    expect(codingRecord.instructionsContent).toContain("CODING_ONLY_DIRECTIVE");
+    expect(codingRecord.instructionsContent).not.toContain("MARKETING_ONLY_DIRECTIVE");
+    expect(codingRecord.skills.map((s) => s.visibleName)).toEqual(["tdd"]);
+    expect(codingRecord.skills[0]?.hasSkillMd).toBe(true);
+
+    // Marketing profile got common + marketing instructions and ONLY `copywriting`
+    expect(marketingRecord.cwd).toBe(projectReal);
+    expect(marketingRecord.instructionsContent).toContain("SHARED_MARKER_V01");
+    expect(marketingRecord.instructionsContent).toContain("MARKETING_ONLY_DIRECTIVE");
+    expect(marketingRecord.instructionsContent).not.toContain("CODING_ONLY_DIRECTIVE");
+    expect(marketingRecord.skills.map((s) => s.visibleName)).toEqual(["copywriting"]);
+    expect(marketingRecord.skills[0]?.hasSkillMd).toBe(true);
+
+    expect(codingRecord.environmentDir).not.toBe(marketingRecord.environmentDir);
+
+    // 5. Verify session manifests record accurate skills, revisions, digests, and distinct snapshot hashes
+    const sessionsDir = join(xdgDataHome, "cosplay", "sessions");
+    const sessionIds = await readdir(sessionsDir);
+    expect(sessionIds).toHaveLength(2);
+
+    const manifests = await Promise.all(
+      sessionIds.map(
+        async (id) =>
+          JSON.parse(
+            await readFile(join(sessionsDir, id, "manifest.json"), "utf8"),
+          ) as SessionManifest,
+      ),
+    );
+    const codingManifest = manifests.find((m) => m.profile === "coding");
+    const marketingManifest = manifests.find((m) => m.profile === "marketing");
+
+    expect(codingManifest).toBeDefined();
+    expect(marketingManifest).toBeDefined();
+    expect(codingManifest?.status).toBe("completed");
+    expect(marketingManifest?.status).toBe("completed");
+    expect(codingManifest?.project_real_path).toBe(projectReal);
+    expect(marketingManifest?.project_real_path).toBe(projectReal);
+    expect(codingManifest?.profile_snapshot_hash).not.toBe(
+      marketingManifest?.profile_snapshot_hash,
+    );
+    expect(codingManifest?.environment_cache_key).not.toBe(
+      marketingManifest?.environment_cache_key,
+    );
+    expect(codingManifest?.skills).toEqual([
+      {
+        id: "acme/suite/tdd",
+        revision: commitSha,
+        digest: tddLock!.integrity,
+      },
+    ]);
+    expect(marketingManifest?.skills).toEqual([
+      {
+        id: "acme/suite/copywriting",
+        revision: commitSha,
+        digest: copyLock!.integrity,
+      },
+    ]);
   });
 });

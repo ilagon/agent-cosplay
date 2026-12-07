@@ -1,7 +1,14 @@
 import type { Command } from "commander";
 import { resolveCosplayPaths } from "../config/paths.ts";
+import {
+  disableSkill,
+  enableSkill,
+  type DisableSkillResult,
+  type EnableSkillResult,
+} from "../skills/enable.ts";
 import { importLocalSkill, type LocalSkillPreImportInfo } from "../skills/import.ts";
 import { listSkills, type SkillListItem } from "../skills/list.ts";
+import { registerSkillInstallCommand } from "./skill-install.ts";
 
 function formatPreImportNotice(info: LocalSkillPreImportInfo): string {
   const lines = [
@@ -59,10 +66,32 @@ function formatSkillListHuman(
   return `${lines.join("\n")}\n`;
 }
 
+function formatEnableResultHuman(result: EnableSkillResult): string {
+  if (result.status === "unchanged") {
+    return `Already enabled in profile "${result.profile}": ${result.resolvedIds.join(", ")}\n`;
+  }
+  if (result.resolvedKind === "package") {
+    return `Enabled ${result.added.length} skill(s) from package "${result.target}" in profile "${result.profile}": ${result.added.join(", ")}\n`;
+  }
+  return `Enabled ${result.added.join(", ")} in profile "${result.profile}"\n`;
+}
+
+function formatDisableResultHuman(result: DisableSkillResult): string {
+  if (result.status === "unchanged") {
+    return `Not enabled in profile "${result.profile}": ${result.resolvedIds.join(", ")}\n`;
+  }
+  if (result.resolvedKind === "package") {
+    return `Disabled ${result.removed.length} skill(s) from package "${result.target}" in profile "${result.profile}": ${result.removed.join(", ")}\n`;
+  }
+  return `Disabled ${result.removed.join(", ")} in profile "${result.profile}"\n`;
+}
+
 export function registerSkillCommand(program: Command): void {
   const skillCmd = program
     .command("skill")
     .description("Manage skills in the immutable Cosplay registry");
+
+  registerSkillInstallCommand(skillCmd);
 
   skillCmd
     .command("import")
@@ -128,5 +157,71 @@ export function registerSkillCommand(program: Command): void {
       }
 
       process.stdout.write(formatSkillListHuman(result.skills, result.profile));
+    });
+
+  skillCmd
+    .command("enable")
+    .description("Enable an installed skill or package in a profile")
+    .argument("<id>", "Skill ID, package ID, or unambiguous short name")
+    .requiredOption("-p, --profile <profile>", "Target profile name")
+    .option("--json", "Output machine-readable JSON")
+    .action(async (skillId: string, options: { profile: string; json?: boolean }) => {
+      const paths = resolveCosplayPaths();
+      const result = await enableSkill(skillId, options.profile, paths);
+
+      if (options.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              action: result.action,
+              status: result.status,
+              profile: result.profile,
+              target: result.target,
+              resolved_kind: result.resolvedKind,
+              resolved_ids: result.resolvedIds,
+              added: result.added,
+              skills: result.skills,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+        return;
+      }
+
+      process.stdout.write(formatEnableResultHuman(result));
+    });
+
+  skillCmd
+    .command("disable")
+    .description("Disable a skill or package in a profile without removing it from the registry")
+    .argument("<id>", "Skill ID, package ID, or unambiguous short name")
+    .requiredOption("-p, --profile <profile>", "Target profile name")
+    .option("--json", "Output machine-readable JSON")
+    .action(async (skillId: string, options: { profile: string; json?: boolean }) => {
+      const paths = resolveCosplayPaths();
+      const result = await disableSkill(skillId, options.profile, paths);
+
+      if (options.json) {
+        process.stdout.write(
+          `${JSON.stringify(
+            {
+              action: result.action,
+              status: result.status,
+              profile: result.profile,
+              target: result.target,
+              resolved_kind: result.resolvedKind,
+              resolved_ids: result.resolvedIds,
+              removed: result.removed,
+              skills: result.skills,
+            },
+            null,
+            2,
+          )}\n`,
+        );
+        return;
+      }
+
+      process.stdout.write(formatDisableResultHuman(result));
     });
 }

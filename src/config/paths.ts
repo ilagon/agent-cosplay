@@ -1,5 +1,5 @@
 import { homedir } from "node:os";
-import { dirname, isAbsolute, join, resolve } from "node:path";
+import { dirname, isAbsolute, join, relative, resolve } from "node:path";
 import type { EnvMap } from "../types.ts";
 
 export interface CosplayPaths {
@@ -65,4 +65,31 @@ export function resolveRelativeToFile(
     return resolve(expanded);
   }
   return resolve(dirname(declaringFile), expanded);
+}
+
+const SAFE_SEGMENT_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
+
+export function resolveCompiledEnvironmentDir(
+  paths: CosplayPaths,
+  profileName: string,
+  harnessId: string,
+  contentHash: string,
+): string {
+  for (const [label, segment] of [
+    ["profile name", profileName],
+    ["harness ID", harnessId],
+    ["content hash", contentHash],
+  ] as const) {
+    if (!SAFE_SEGMENT_PATTERN.test(segment) || segment.includes("..")) {
+      throw new Error(`Invalid ${label} "${segment}" for compiled environment directory.`);
+    }
+  }
+
+  const root = resolve(paths.environmentsDir);
+  const target = resolve(root, profileName, harnessId, contentHash);
+  const rel = relative(root, target);
+  if (!rel || rel === ".." || rel.startsWith("../") || rel.startsWith("..\\") || isAbsolute(rel)) {
+    throw new Error(`Compiled environment path escaped environments root: ${target}`);
+  }
+  return target;
 }

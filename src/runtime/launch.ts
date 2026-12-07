@@ -1,20 +1,28 @@
 import { loadCosplayConfig, loadProfile, type LoadedProfile } from "../config/load.ts";
 import { resolveCosplayPaths, type CosplayPaths } from "../config/paths.ts";
+import type { CosplayConfig } from "../config/schemas.ts";
 import type { HarnessAdapter, LaunchSpec } from "../harnesses/adapter.ts";
 import { getHarnessAdapter } from "../harnesses/registry.ts";
 import { loadProjectsConfig } from "../projects/registry.ts";
+import { resolveProfileSkills } from "../skills/resolve.ts";
 import {
   signalToExitCode,
   type EnvMap,
   type SessionManifest,
   type SessionStatus,
 } from "../types.ts";
+import { compileEnvironment } from "./compiler.ts";
 import {
   resolveHarnessId,
   resolveProfileName,
   resolveProjectTarget,
 } from "./resolve.ts";
-import { compileSessionRuntime, writeSessionManifest } from "./session.ts";
+import {
+  allocateSessionPaths,
+  buildInitialSessionManifest,
+  ensureSessionRuntimeDir,
+  writeSessionManifest,
+} from "./session.ts";
 
 export interface RunSessionOptions {
   readonly projectPath: string;
@@ -48,6 +56,7 @@ async function resolveLaunchInputs(
   callerCwd: string,
 ): Promise<{
   projectRealPath: string;
+  cosplayConfig: CosplayConfig;
   profile: LoadedProfile;
   adapter: HarnessAdapter;
 }> {
@@ -83,6 +92,7 @@ async function resolveLaunchInputs(
 
   return {
     projectRealPath: resolvedTarget.realPath,
+    cosplayConfig,
     profile,
     adapter: getHarnessAdapter(resolvedHarness.value),
   };
@@ -163,7 +173,7 @@ export async function runSession(options: RunSessionOptions): Promise<RunSession
   const callerCwd = options.cwd ?? process.cwd();
   const paths = resolveCosplayPaths(env);
 
-  const { projectRealPath, profile, adapter } = await resolveLaunchInputs(
+  const { projectRealPath, cosplayConfig, profile, adapter } = await resolveLaunchInputs(
     options,
     paths,
     callerCwd,
@@ -182,15 +192,38 @@ export async function runSession(options: RunSessionOptions): Promise<RunSession
     );
   }
 
-  const compiled = await compileSessionRuntime(paths, profile);
+  // Pure read-only validation of all profile + global skill references against lockfile & registry.
+  // Fails closed with concrete remediation before any environment or session state is created.
+  const resolvedSkills = await resolveProfileSkills({
+    profileName: profile.name,
+    profileSkills: profile.skills,
+    globalSkills: cosplayConfig.skills,
+    paths,
+  });
+
+  // Compile content-addressed, immutable environment atomically.
+  const compiledEnv = await compileEnvironment({
+    paths,
+    cosplayConfig,
+    profile,
+    skills: resolvedSkills,
+    harnessId: adapter.id,
+    harnessVersion: installation.version,
+    adapterVersion: adapter.version,
+  });
+
+  const session = allocateSessionPaths(paths);
 
   const launchContext = {
-    sessionId: compiled.sessionId,
+    sessionId: session.sessionId,
     installation,
     profile,
     projectRealPath,
-    runtimeDir: compiled.runtimeDir,
-    instructionsFile: compiled.instructionsFile,
+    runtimeDir: session.runtimeDir,
+    environment: compiledEnv,
+    instructionsFile: compiledEnv.instructionsFile,
+    skillsDir: compiledEnv.skillsDir,
+    skills: compiledEnv.skills,
     nativeArgs: options.nativeArgs ?? [],
     env,
   };
@@ -204,21 +237,15 @@ export async function runSession(options: RunSessionOptions): Promise<RunSession
     throw new Error(`Harness "${adapter.id}" validation failed:\n${details}`);
   }
 
+  await ensureSessionRuntimeDir(session);
   const spec = await adapter.prepare(launchContext);
 
-  const initialManifest: SessionManifest = {
-    schema_version: 1,
-    session_id: compiled.sessionId,
-    started_at: new Date().toISOString(),
-    status: "running",
-    profile: profile.name,
-    project_real_path: projectRealPath,
-    harness_id: adapter.id,
-    harness_version: installation.version,
-    adapter_version: adapter.version,
-    runtime_path: compiled.runtimeDir,
-  };
-  await writeSessionManifest(compiled.manifestPath, initialManifest);
+  const initialManifest = buildInitialSessionManifest({
+    session,
+    environment: compiledEnv,
+    projectRealPath,
+  });
+  await writeSessionManifest(session.manifestPath, initialManifest);
 
   let outcome: ChildOutcome;
   try {
@@ -230,7 +257,7 @@ export async function runSession(options: RunSessionOptions): Promise<RunSession
       status: "failed",
       exit_code: 1,
     };
-    await writeSessionManifest(compiled.manifestPath, failedManifest);
+    await writeSessionManifest(session.manifestPath, failedManifest);
     await adapter.cleanup(failedManifest);
     throw err;
   }
@@ -243,7 +270,7 @@ export async function runSession(options: RunSessionOptions): Promise<RunSession
     ...(outcome.signal !== undefined ? { signal: outcome.signal } : {}),
   };
 
-  await writeSessionManifest(compiled.manifestPath, finalManifest);
+  await writeSessionManifest(session.manifestPath, finalManifest);
   await adapter.cleanup(finalManifest);
 
   return { exitCode: outcome.exitCode, manifest: finalManifest };
