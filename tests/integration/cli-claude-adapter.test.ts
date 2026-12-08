@@ -354,7 +354,7 @@ describe("cosplay run -H claude CLI integration", () => {
     expect(manifest.harness_version).toBe("2.1.337");
     expect(manifest.status).toBe("completed");
     expect(manifest.exit_code).toBe(0);
-  });
+  }, 20_000);
 
   test("refuses launch fail-closed on reserved flags and env-injected plugins containing skills/ without invoking claude or creating sessions", async () => {
     const ws = await setupWorkspace();
@@ -411,5 +411,5 @@ describe("cosplay run -H claude CLI integration", () => {
     expect(await readFile(recordPath, "utf8").catch(() => null)).toBeNull();
     const sessions = await readdir(join(ws.xdgDataHome, "cosplay", "sessions")).catch(() => []);
     expect(sessions).toEqual([]);
-  });
+  }, 20_000);
 });

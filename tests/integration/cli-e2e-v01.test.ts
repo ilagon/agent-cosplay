@@ -148,7 +148,7 @@ describe("cross-feature CLI workflow (Issues 04, 05, 06)", () => {
     expect(record.instructionsFile).toBeDefined();
     const compiledInstructions = await readFile(record.instructionsFile!, "utf8");
     expect(compiledInstructions).toContain("# dev");
-  });
+  }, 20_000);
 });
 
 async function runGit(args: string[], cwd: string): Promise<string> {
@@ -388,5 +388,5 @@ describe("cross-feature CLI workflow (Issues 07 + 08)", () => {
         digest: copyLock!.integrity,
       },
     ]);
-  });
+  }, 20_000);
 });

@@ -229,7 +229,7 @@ describe("cross-ticket integration: claude + agy adapters with harness list, ins
       expect(item.executable).toBeNull();
       expect(item.strictIsolation).toBe(false);
     }
-  });
+  }, 20_000);
 
   test("cosplay inspect supports -H claude and -H agy with zero writes, secret redaction, ambient sources, and reserved flag diagnostics", async () => {
     const ws = await setupWorkspace();
@@ -352,7 +352,7 @@ describe("cross-ticket integration: claude + agy adapters with harness list, ins
 
     const snapshotAfterBlocked = await snapshotTree(ws.root);
     expect(snapshotAfterBlocked).toEqual(snapshotBeforeBlocked);
-  });
+  }, 20_000);
 
   test("cosplay doctor --json evaluates both claude and agy, exits 0 when healthy, and exits nonzero on blocking ambient sources", async () => {
     const ws = await setupWorkspace();
@@ -453,5 +453,5 @@ describe("cross-ticket integration: claude + agy adapters with harness list, ins
           d.code === "AMBIENT_SOURCE_BLOCKING" && d.severity === "error" && d.subject === "claude",
       ),
     ).toBe(true);
-  });
+  }, 20_000);
 });

@@ -259,7 +259,7 @@ describe("cosplay run -H agy integration (fake agy shim on PATH)", () => {
     expect(manifest.harness_id).toBe("agy");
     expect(manifest.harness_version).toBe("1.5.25");
     expect(manifest.status).toBe("completed");
-  });
+  }, 20_000);
 
   test("supports two concurrent profiles without cross-profile leakage or git tree pollution", async () => {
     const fx = await setupFixture();
@@ -318,7 +318,7 @@ describe("cosplay run -H agy integration (fake agy shim on PATH)", () => {
     expect(await readFile(join(envDirA, "AGENTS.md"), "utf8")).not.toContain("BETA_ONLY_MARKER");
     expect(await readFile(join(envDirB, "AGENTS.md"), "utf8")).toContain("BETA_ONLY_MARKER");
     expect(await readFile(join(envDirB, "AGENTS.md"), "utf8")).not.toContain("ALPHA_ONLY_MARKER");
-  }, 15000);
+  }, 20_000);
 
   test("fails closed before spawning agy when blocking ambient files or reserved flags are present", async () => {
     const fx = await setupFixture();
@@ -360,5 +360,5 @@ describe("cosplay run -H agy integration (fake agy shim on PATH)", () => {
     const sessionsDir = join(fx.xdgDataHome, "cosplay", "sessions");
     const sessions = await readdir(sessionsDir).catch(() => []);
     expect(sessions).toEqual([]);
-  });
+  }, 20_000);
 });

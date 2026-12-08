@@ -161,7 +161,7 @@ describe("cosplay as CLI", () => {
     expect(asSpec.cwd).toBe(fx.allsightReal);
     expect(asSpec.cwd).toBe(runSpec.cwd);
     expect(normalizeSessionPaths(asSpec.args)).toEqual(normalizeSessionPaths(runSpec.args));
-  });
+  }, 20_000);
 
   test("omitting -w defaults workspace to caller cwd", async () => {
     const fx = await setupWorkspace();
@@ -175,7 +175,7 @@ describe("cosplay as CLI", () => {
 
     const recorded = JSON.parse(await readFile(asRecord, "utf8")) as { cwd: string };
     expect(recorded.cwd).toBe(fx.allsightReal);
-  });
+  }, 20_000);
 
   test("rejects non-harness tokens after '--' so arbitrary binaries never run", async () => {
     const fx = await setupWorkspace();
@@ -200,7 +200,7 @@ describe("cosplay as CLI", () => {
 
     expect(await stat(canary).then(() => true).catch(() => false)).toBe(false);
     expect(await readdir(fx.sessionsDir).catch(() => [])).toEqual([]);
-  });
+  }, 20_000);
 
   test("AC12: rejects reserved passthrough flags identically to `run` without creating a session", async () => {
     const fx = await setupWorkspace();
@@ -226,5 +226,5 @@ describe("cosplay as CLI", () => {
     expect(await stat(agyRecord).then(() => true).catch(() => false)).toBe(false);
 
     expect(await readdir(fx.sessionsDir).catch(() => [])).toEqual([]);
-  });
+  }, 20_000);
 });

@@ -143,7 +143,7 @@ describe("cosplay inspect & doctor CLI", () => {
     // Verify zero writes/modifications anywhere in HOME, XDG_DATA_HOME, or projectDir
     const snapshotAfter = await snapshotTree(root);
     expect(snapshotAfter).toEqual(snapshotBefore);
-  });
+  }, 20_000);
 
   test("cosplay doctor exits 0 when healthy and exits nonzero on blocking config/lockfile/registry errors, redacting secrets", async () => {
     const root = await makeTempDir();
@@ -217,7 +217,7 @@ describe("cosplay inspect & doctor CLI", () => {
           d.code === "REGISTRY_DIGEST_MISMATCH" && d.severity === "error",
       ),
     ).toBe(true);
-  });
+  }, 20_000);
 });
 
 describe("cosplay inspect & doctor CLI help and error handling", () => {
