@@ -9,10 +9,12 @@ import {
   editProfile,
   listProfiles,
   parseEditorCommand,
+  requiresInteractiveTty,
 } from "../../src/commands/profile.ts";
 import { atomicWriteFile } from "../../src/config/atomic.ts";
 import { loadCosplayConfig, loadProfile } from "../../src/config/load.ts";
 import { resolveCosplayPaths } from "../../src/config/paths.ts";
+import { buildIsolatedEnv, createExecutableShim } from "../helpers/process.ts";
 
 const tempDirs: string[] = [];
 
@@ -448,6 +450,68 @@ describe("parseEditorCommand", () => {
     expect(() => parseEditorCommand('code "--wait')).toThrow(/unterminated/i);
     expect(() => parseEditorCommand("code '--wait")).toThrow(/unterminated/i);
   });
+
+  test("preserves literal Windows path backslashes (unquoted, quoted with spaces, and UNC paths) while keeping POSIX escaping on Unix", () => {
+    expect(
+      parseEditorCommand('"C:\\Program Files\\Microsoft VS Code\\bin\\code.cmd" --wait', "win32"),
+    ).toEqual({
+      command: "C:\\Program Files\\Microsoft VS Code\\bin\\code.cmd",
+      args: ["--wait"],
+    });
+
+    expect(parseEditorCommand("C:\\Tools\\Editor\\ed.exe --flag", "win32")).toEqual({
+      command: "C:\\Tools\\Editor\\ed.exe",
+      args: ["--flag"],
+    });
+
+    expect(
+      parseEditorCommand('"\\\\server\\share\\tools\\editor.exe" --wait', "win32"),
+    ).toEqual({
+      command: "\\\\server\\share\\tools\\editor.exe",
+      args: ["--wait"],
+    });
+
+    expect(
+      parseEditorCommand("\\\\server\\share\\code.cmd --marker '$HOME;echo NO'", "win32"),
+    ).toEqual({
+      command: "\\\\server\\share\\code.cmd",
+      args: ["--marker", "$HOME;echo NO"],
+    });
+
+    // Inside double quotes on Windows, escaped \" still unescapes to literal quote
+    expect(parseEditorCommand('"C:\\Tools\\ed.exe" --title "hello \\"world\\""', "win32")).toEqual({
+      command: "C:\\Tools\\ed.exe",
+      args: ["--title", 'hello "world"'],
+    });
+
+    // On POSIX, backslash still escapes spaces outside quotes and \\ inside double quotes
+    expect(parseEditorCommand("/opt/my\\ editor/bin/ed --wait", "linux")).toEqual({
+      command: "/opt/my editor/bin/ed",
+      args: ["--wait"],
+    });
+
+    // OS-appropriate hint text when empty
+    expect(() => parseEditorCommand("", "win32")).toThrow(/notepad/i);
+    expect(() => parseEditorCommand("", "win32")).toThrow(/code --wait/i);
+    expect(() => parseEditorCommand("", "linux")).toThrow(/EDITOR=vi/);
+  });
+
+  test("requiresInteractiveTty strips .exe/.cmd/.bat suffixes when detecting TTY-only editors", () => {
+    for (const cmd of [
+      "vim.exe",
+      "C:\\Tools\\nvim.exe",
+      "C:\\Tools\\nano.cmd",
+      "C:\\Tools\\vi.BAT",
+      "hx.exe",
+    ]) {
+      expect(requiresInteractiveTty(cmd, [], "win32")).toBe(true);
+    }
+
+    expect(requiresInteractiveTty("C:\\Tools\\emacs.exe", ["-nw"], "win32")).toBe(true);
+    expect(requiresInteractiveTty("C:\\Tools\\emacs.exe", [], "win32")).toBe(false);
+    expect(requiresInteractiveTty("C:\\Tools\\code.cmd", ["--wait"], "win32")).toBe(false);
+    expect(requiresInteractiveTty("notepad.exe", [], "win32")).toBe(false);
+  });
 });
 
 describe("editProfile", () => {
@@ -526,5 +590,47 @@ describe("editProfile", () => {
       isTTY: false,
     });
     expect(failed.exitCode).toBe(3);
+  });
+
+  test("launches cross-platform editor shim (.cmd on Windows, POSIX executable on Unix) via PATH and rejects .exe TTY editors in non-TTY mode", async () => {
+    const homeDir = await makeTempHome();
+    const paths = resolveCosplayPaths({}, homeDir);
+    await initCosplayConfig(paths);
+    await createProfile({ name: "coding", paths });
+
+    // No silent notepad fallback when EDITOR and VISUAL are unset
+    await expect(
+      editProfile({ name: "coding", paths, env: {}, isTTY: true }),
+    ).rejects.toThrow(process.platform === "win32" ? /notepad/i : /EDITOR=vi/);
+
+    // Rejects vim.exe in non-TTY mode
+    await expect(
+      editProfile({ name: "coding", paths, env: { EDITOR: "vim.exe" }, isTTY: false }),
+    ).rejects.toThrow(/non-interactive|TTY/i);
+
+    // Cross-platform shim resolved via PATH (tests PATHEXT + safe .cmd spawn on Windows)
+    const binDir = join(homeDir, "editor bin");
+    const shim = await createExecutableShim({
+      dir: binDir,
+      name: "my-editor",
+      scriptContent: [
+        'import { readFileSync, writeFileSync } from "node:fs";',
+        "const args = process.argv.slice(2);",
+        "const target = args[args.length - 1];",
+        "if (!target) process.exit(2);",
+        'const content = readFileSync(target, "utf8");',
+        'writeFileSync(target, `${content}description: Edited via shim\\n`, "utf8");',
+      ].join("\n"),
+    });
+
+    const res = await editProfile({
+      name: "coding",
+      paths,
+      env: buildIsolatedEnv({ EDITOR: `${shim.name} --wait` }, { prependPath: [binDir] }),
+      isTTY: false,
+    });
+    expect(res.exitCode).toBe(0);
+    const loaded = await loadProfile("coding", paths);
+    expect(loaded.description).toBe("Edited via shim");
   });
 });

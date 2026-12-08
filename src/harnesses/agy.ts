@@ -1,5 +1,4 @@
 import {
-  access,
   chmod,
   copyFile,
   lstat,
@@ -10,7 +9,6 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { constants as fsConstants } from "node:fs";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import {
@@ -19,6 +17,7 @@ import {
   pathsEqual,
   resolveHomeDir,
 } from "../config/platform.ts";
+import { resolveExecutable, runCapturedProcess } from "../runtime/process.ts";
 import type {
   AmbientSource,
   Capabilities,
@@ -172,59 +171,12 @@ function compareCodePoints(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function filterDefinedEnv(env: EnvMap): Record<string, string> {
-  const clean: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (value !== undefined) {
-      clean[key] = value;
-    }
-  }
-  return clean;
-}
-
-async function isExecutableFile(candidatePath: string): Promise<boolean> {
-  try {
-    const st = await stat(candidatePath);
-    if (!st.isFile()) {
-      return false;
-    }
-    await access(candidatePath, fsConstants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
-async function findOnPath(commandName: string, env: EnvMap): Promise<string | null> {
-  const pathValue = getEnvValue(env, "PATH");
-  if (!pathValue) {
-    return null;
-  }
-
-  for (const dir of pathValue.split(delimiter)) {
-    if (!dir) {
-      continue;
-    }
-    const candidate = join(dir, commandName);
-    if (await isExecutableFile(candidate)) {
-      return candidate;
-    }
-  }
-
-  return null;
-}
-
 async function resolveAgyExecutable(env: EnvMap): Promise<string | null> {
   const override = getEnvValue(env, "COSPLAY_AGY_BIN")?.trim();
   if (override && override.length > 0) {
-    const resolved = override.includes("/") ? resolve(override) : await findOnPath(override, env);
-    if (!resolved) {
-      return null;
-    }
-    return (await isExecutableFile(resolved)) ? resolved : null;
+    return resolveExecutable(override, { env });
   }
-
-  return findOnPath("agy", env);
+  return resolveExecutable("agy", { env });
 }
 
 function parseVersionOutput(rawOutput: string): string {
@@ -242,17 +194,9 @@ function parseVersionOutput(rawOutput: string): string {
 
 async function queryAgyVersion(executable: string, env: EnvMap): Promise<string | null> {
   try {
-    const proc = Bun.spawn([executable, "--version"], {
-      env: filterDefinedEnv(env),
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
+    const { stdout, stderr, exitCode } = await runCapturedProcess(executable, ["--version"], {
+      env,
     });
-    const [stdout, stderr, exitCode] = await Promise.all([
-      new Response(proc.stdout).text(),
-      new Response(proc.stderr).text(),
-      proc.exited,
-    ]);
     if (exitCode !== 0) {
       return null;
     }

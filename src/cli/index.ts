@@ -1,4 +1,5 @@
-#!/usr/bin/env bun
+#!/usr/bin/env node
+import { realpathSync } from "node:fs";
 import { Command } from "commander";
 import pkg from "../../package.json";
 import { registerAsCommand } from "../commands/as.ts";
@@ -9,6 +10,7 @@ import { registerInspectCommand } from "../commands/inspect.ts";
 import { registerProfileCommand } from "../commands/profile.ts";
 import { registerProjectCommand } from "../commands/project.ts";
 import { registerSkillCommand } from "../commands/skill.ts";
+import { getPathModule, isWindowsPlatform, pathsEqual } from "../config/platform.ts";
 import { runSession } from "../runtime/launch.ts";
 import { runInteractiveLauncher } from "./interactive.ts";
 import { isInteractiveTty } from "./prompts.ts";
@@ -85,7 +87,69 @@ export function createProgram(nativeArgs: readonly string[] = []): Command {
   return program;
 }
 
-if (import.meta.main) {
+function fileUrlToPlatformPath(moduleUrl: string, platform: NodeJS.Platform): string | null {
+  let parsed: URL;
+  try {
+    parsed = new URL(moduleUrl);
+  } catch {
+    return null;
+  }
+  if (parsed.protocol !== "file:") {
+    return null;
+  }
+
+  let decoded: string;
+  try {
+    decoded = decodeURIComponent(parsed.pathname);
+  } catch {
+    return null;
+  }
+
+  if (isWindowsPlatform(platform)) {
+    if (parsed.hostname.length > 0 && parsed.hostname.toLowerCase() !== "localhost") {
+      return `\\\\${parsed.hostname}${decoded.replaceAll("/", "\\")}`;
+    }
+    const stripped = /^\/[a-zA-Z]:/.test(decoded) ? decoded.slice(1) : decoded;
+    return stripped.replaceAll("/", "\\");
+  }
+
+  return decoded;
+}
+
+function safeRealpath(targetPath: string, platform: NodeJS.Platform): string {
+  const pathMod = getPathModule(platform);
+  if (platform === process.platform) {
+    try {
+      return realpathSync(targetPath);
+    } catch {
+      // Virtual filesystems (e.g. bun build --compile $bunfs / ~BUN) or missing paths
+      return pathMod.resolve(targetPath);
+    }
+  }
+  return pathMod.resolve(targetPath);
+}
+
+export function isDirectExecution(
+  moduleUrl: string,
+  argv: readonly string[] = process.argv,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const entryArg = argv[1];
+  if (!entryArg) {
+    return false;
+  }
+
+  const modulePath = fileUrlToPlatformPath(moduleUrl, platform);
+  if (!modulePath) {
+    return false;
+  }
+
+  const resolvedEntry = safeRealpath(entryArg, platform);
+  const resolvedModule = safeRealpath(modulePath, platform);
+  return pathsEqual(resolvedEntry, resolvedModule, platform);
+}
+
+if (isDirectExecution(import.meta.url, process.argv)) {
   const { cliArgv, nativeArgs } = splitPassthroughArgs(process.argv);
   const program = createProgram(nativeArgs);
   try {

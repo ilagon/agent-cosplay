@@ -1,21 +1,27 @@
 import { lstat, mkdir, readdir, rm, stat } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { Command } from "commander";
 import { stringify as stringifyYaml } from "yaml";
 import { atomicWriteFile } from "../config/atomic.ts";
 import { loadCosplayConfig, loadProfile } from "../config/load.ts";
 import { resolveCosplayPaths, type CosplayPaths } from "../config/paths.ts";
-import { pathsEqual } from "../config/platform.ts";
+import {
+  getEnvValue,
+  getPathModule,
+  isWindowsPlatform,
+  pathsEqual,
+} from "../config/platform.ts";
 import { ProfileNameSchema } from "../config/schemas.ts";
 import {
   createClackPromptAdapter,
   isInteractiveTty,
   type PromptAdapter,
 } from "../cli/prompts.ts";
+import { runInteractiveProcess } from "../runtime/process.ts";
 import { enableSkill } from "../skills/enable.ts";
 import { loadSkillsLock } from "../skills/lockfile.ts";
 import { groupSkillsByPackage, pickSkillsForProfile } from "../skills/picker.ts";
-import { signalToExitCode, type EnvMap } from "../types.ts";
+import type { EnvMap } from "../types.ts";
 
 export interface ProfileListItem {
   readonly name: string;
@@ -299,14 +305,23 @@ export interface ParsedEditorCommand {
   readonly args: readonly string[];
 }
 
-export function parseEditorCommand(rawEditor: string): ParsedEditorCommand {
+function noEditorConfiguredMessage(platform: NodeJS.Platform = process.platform): string {
+  if (isWindowsPlatform(platform)) {
+    return 'No editor configured. Set the EDITOR environment variable (for example: EDITOR="code --wait" or EDITOR=notepad).';
+  }
+  return 'No editor configured. Set the EDITOR environment variable (for example: EDITOR="code --wait" or EDITOR=vi).';
+}
+
+export function parseEditorCommand(
+  rawEditor: string,
+  platform: NodeJS.Platform = process.platform,
+): ParsedEditorCommand {
   const trimmed = rawEditor.trim();
   if (trimmed.length === 0) {
-    throw new Error(
-      'No editor configured. Set the EDITOR environment variable (for example: EDITOR="code --wait" or EDITOR=vi).',
-    );
+    throw new Error(noEditorConfiguredMessage(platform));
   }
 
+  const windows = isWindowsPlatform(platform);
   const tokens: string[] = [];
   let current = "";
   let inToken = false;
@@ -329,7 +344,7 @@ export function parseEditorCommand(rawEditor: string): ParsedEditorCommand {
         quote = null;
       } else if (ch === "\\" && i + 1 < trimmed.length) {
         const next = trimmed[i + 1]!;
-        if (next === '"' || next === "\\") {
+        if (next === '"' || (!windows && next === "\\")) {
           current += next;
           i += 1;
         } else {
@@ -347,7 +362,7 @@ export function parseEditorCommand(rawEditor: string): ParsedEditorCommand {
       continue;
     }
 
-    if (ch === "\\" && i + 1 < trimmed.length) {
+    if (!windows && ch === "\\" && i + 1 < trimmed.length) {
       current += trimmed[i + 1]!;
       inToken = true;
       i += 1;
@@ -377,9 +392,7 @@ export function parseEditorCommand(rawEditor: string): ParsedEditorCommand {
 
   const [command, ...args] = tokens;
   if (!command) {
-    throw new Error(
-      'No editor configured. Set the EDITOR environment variable (for example: EDITOR="code --wait" or EDITOR=vi).',
-    );
+    throw new Error(noEditorConfiguredMessage(platform));
   }
 
   return { command, args };
@@ -400,8 +413,15 @@ const TTY_ONLY_EDITORS = new Set([
   "ed",
 ]);
 
-function requiresInteractiveTty(command: string, args: readonly string[]): boolean {
-  const name = basename(command).toLowerCase();
+const WINDOWS_EDITOR_SUFFIX_PATTERN = /\.(?:exe|cmd|bat|com)$/i;
+
+export function requiresInteractiveTty(
+  command: string,
+  args: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const pathMod = getPathModule(platform);
+  const name = pathMod.basename(command).toLowerCase().replace(WINDOWS_EDITOR_SUFFIX_PATTERN, "");
   if (TTY_ONLY_EDITORS.has(name)) {
     return true;
   }
@@ -409,18 +429,6 @@ function requiresInteractiveTty(command: string, args: readonly string[]): boole
     return true;
   }
   return false;
-}
-
-const FORWARDED_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
-
-function filterDefinedEnv(env: EnvMap): Record<string, string> {
-  const clean: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (value !== undefined) {
-      clean[key] = value;
-    }
-  }
-  return clean;
 }
 
 export interface EditProfileOptions {
@@ -485,11 +493,12 @@ export async function editProfile(options: EditProfileOptions): Promise<EditProf
     targetFile = resolvedInstructions;
   }
 
-  const rawEditor = (env.EDITOR !== undefined ? env.EDITOR : env.VISUAL)?.trim();
+  const configuredEditor = getEnvValue(env, "EDITOR");
+  const rawEditor = (
+    configuredEditor !== undefined ? configuredEditor : getEnvValue(env, "VISUAL")
+  )?.trim();
   if (!rawEditor) {
-    throw new Error(
-      'No editor configured. Set the EDITOR environment variable (for example: EDITOR="code --wait" or EDITOR=vi).',
-    );
+    throw new Error(noEditorConfiguredMessage());
   }
 
   const { command, args } = parseEditorCommand(rawEditor);
@@ -500,53 +509,15 @@ export async function editProfile(options: EditProfileOptions): Promise<EditProf
     );
   }
 
-  let child: ReturnType<typeof Bun.spawn>;
+  let exitCode: number;
   try {
-    child = Bun.spawn([command, ...args, targetFile], {
-      env: filterDefinedEnv(env),
-      stdin: "inherit",
-      stdout: "inherit",
-      stderr: "inherit",
-    });
+    const outcome = await runInteractiveProcess(command, [...args, targetFile], { env });
+    exitCode = outcome.exitCode;
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(
       `Failed to launch editor "${command}": ${detail}. Check your EDITOR environment variable.`,
     );
-  }
-
-  let forwardedSignal: NodeJS.Signals | null = null;
-  const listeners = new Map<NodeJS.Signals, () => void>();
-  for (const sig of FORWARDED_SIGNALS) {
-    const handler = () => {
-      forwardedSignal ??= sig;
-      try {
-        child.kill(sig);
-      } catch {
-        // Editor process may already have exited.
-      }
-    };
-    listeners.set(sig, handler);
-    process.on(sig, handler);
-  }
-
-  try {
-    await child.exited;
-  } finally {
-    for (const [sig, handler] of listeners) {
-      process.off(sig, handler);
-    }
-  }
-
-  let exitCode: number;
-  if (child.signalCode !== null) {
-    exitCode = signalToExitCode(child.signalCode);
-  } else if (child.exitCode !== null) {
-    exitCode = child.exitCode;
-  } else if (forwardedSignal !== null) {
-    exitCode = signalToExitCode(forwardedSignal);
-  } else {
-    exitCode = 1;
   }
 
   if (exitCode === 0 && !options.instructions) {

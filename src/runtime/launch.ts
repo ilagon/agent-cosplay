@@ -5,13 +5,9 @@ import type { HarnessAdapter, LaunchSpec } from "../harnesses/adapter.ts";
 import { getHarnessAdapter } from "../harnesses/registry.ts";
 import { loadProjectsConfig } from "../projects/registry.ts";
 import { resolveProfileSkills } from "../skills/resolve.ts";
-import {
-  signalToExitCode,
-  type EnvMap,
-  type SessionManifest,
-  type SessionStatus,
-} from "../types.ts";
+import type { EnvMap, SessionManifest } from "../types.ts";
 import { compileEnvironment } from "./compiler.ts";
+import { runInteractiveProcess, type InteractiveProcessOutcome } from "./process.ts";
 import {
   resolveHarnessId,
   resolveProfileName,
@@ -36,18 +32,6 @@ export interface RunSessionOptions {
 export interface RunSessionResult {
   readonly exitCode: number;
   readonly manifest: SessionManifest;
-}
-
-const FORWARDED_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
-
-function filterDefinedEnv(env: EnvMap): Record<string, string> {
-  const clean: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (value !== undefined) {
-      clean[key] = value;
-    }
-  }
-  return clean;
 }
 
 async function resolveLaunchInputs(
@@ -98,74 +82,11 @@ async function resolveLaunchInputs(
   };
 }
 
-interface ChildOutcome {
-  readonly exitCode: number;
-  readonly status: SessionStatus;
-  readonly signal?: string;
-}
-
-async function spawnAndWait(spec: LaunchSpec): Promise<ChildOutcome> {
-  const child = Bun.spawn([spec.executable, ...spec.args], {
+async function spawnAndWait(spec: LaunchSpec): Promise<InteractiveProcessOutcome> {
+  return runInteractiveProcess(spec.executable, spec.args, {
     cwd: spec.cwd,
-    env: filterDefinedEnv(spec.env),
-    stdin: "inherit",
-    stdout: "inherit",
-    stderr: "inherit",
+    env: spec.env,
   });
-
-  let forwardedSignal: NodeJS.Signals | null = null;
-  const listeners = new Map<NodeJS.Signals, () => void>();
-
-  for (const sig of FORWARDED_SIGNALS) {
-    const handler = () => {
-      forwardedSignal ??= sig;
-      try {
-        child.kill(sig);
-      } catch {
-        // Child may already have exited.
-      }
-    };
-    listeners.set(sig, handler);
-    process.on(sig, handler);
-  }
-
-  try {
-    await child.exited;
-  } finally {
-    for (const [sig, handler] of listeners) {
-      process.off(sig, handler);
-    }
-  }
-
-  const childSignal =
-    child.signalCode === null
-      ? undefined
-      : typeof child.signalCode === "number"
-        ? String(child.signalCode)
-        : child.signalCode;
-
-  if (childSignal !== undefined) {
-    const exitCode = signalToExitCode(child.signalCode ?? childSignal);
-    return { exitCode, status: "interrupted", signal: childSignal };
-  }
-
-  const exitCode =
-    child.exitCode !== null
-      ? child.exitCode
-      : forwardedSignal !== null
-        ? signalToExitCode(forwardedSignal)
-        : 1;
-
-  // If a signal was forwarded and the child caught it and exited cleanly (0),
-  // treat the session as completed rather than interrupted.
-  if (forwardedSignal !== null && exitCode !== 0) {
-    return { exitCode, status: "interrupted", signal: forwardedSignal };
-  }
-
-  return {
-    exitCode,
-    status: exitCode === 0 ? "completed" : "failed",
-  };
 }
 
 export async function runSession(options: RunSessionOptions): Promise<RunSessionResult> {
@@ -247,7 +168,7 @@ export async function runSession(options: RunSessionOptions): Promise<RunSession
   });
   await writeSessionManifest(session.manifestPath, initialManifest);
 
-  let outcome: ChildOutcome;
+  let outcome: InteractiveProcessOutcome;
   try {
     outcome = await spawnAndWait(spec);
   } catch (err) {

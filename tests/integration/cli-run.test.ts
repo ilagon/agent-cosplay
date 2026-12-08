@@ -1,50 +1,43 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import {
+  buildIsolatedEnv,
+  CLI_ENTRY,
+  cleanupTempDirs,
+  createDirectoryLink,
+  makeTempDirWithCleanup,
+  REPO_ROOT,
+  runCliSubprocess,
+  runSubprocess,
+} from "../helpers/process.ts";
 
-const CLI_ENTRY = resolve(import.meta.dir, "../../src/cli/index.ts");
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-int-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 async function runCmd(
   cmd: string[],
   options: { cwd?: string; env?: Record<string, string | undefined>; stdin?: string } = {},
 ) {
-  const proc = Bun.spawn(cmd, {
-    cwd: options.cwd,
-    env: options.env,
-    stdin: options.stdin !== undefined ? new TextEncoder().encode(options.stdin) : "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
+  const [executable, ...args] = cmd;
+  if (!executable) {
+    throw new Error("Command cannot be empty");
+  }
+  return runSubprocess(executable, args, options);
 }
 
 async function runCli(
   args: string[],
   options: { cwd?: string; env?: Record<string, string | undefined>; stdin?: string } = {},
 ) {
-  return runCmd([process.execPath, CLI_ENTRY, ...args], options);
+  return runCliSubprocess(args, options);
 }
 
 interface TestFixture {
@@ -93,14 +86,14 @@ async function createFixture(options?: {
   await writeFile(join(projectDir, "README.md"), "# Fixture Project\n");
 
   if (options?.initGit !== false) {
-    const gitEnv = {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    const gitEnv = buildIsolatedEnv({
       HOME: homeDir,
+      USERPROFILE: homeDir,
       GIT_AUTHOR_NAME: "Test",
       GIT_AUTHOR_EMAIL: "test@example.com",
       GIT_COMMITTER_NAME: "Test",
       GIT_COMMITTER_EMAIL: "test@example.com",
-    };
+    });
     const init = await runCmd(["git", "init", "-q"], { cwd: projectDir, env: gitEnv });
     expect(init.exitCode).toBe(0);
     const add = await runCmd(["git", "add", "README.md"], { cwd: projectDir, env: gitEnv });
@@ -119,11 +112,11 @@ async function createFixture(options?: {
     xdgDataHome,
     projectDir,
     projectRealPath,
-    baseEnv: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    baseEnv: buildIsolatedEnv({
       HOME: homeDir,
+      USERPROFILE: homeDir,
       XDG_DATA_HOME: xdgDataHome,
-    },
+    }),
   };
 }
 
@@ -210,7 +203,7 @@ describe("cosplay run with fake harness", () => {
   test("expands leading ~ and resolves symlinked project path to real cwd", async () => {
     const fixture = await createFixture({ initGit: false });
     const linkPath = join(fixture.homeDir, "proj-link");
-    await symlink(fixture.projectDir, linkPath);
+    await createDirectoryLink(fixture.projectDir, linkPath);
     const recordPath = join(fixture.homeDir, "symlink-record.json");
 
     const result = await runCli(["run", "~/proj-link", "-p", "coding", "-H", "fake"], {
@@ -412,42 +405,161 @@ describe("session manifest, exit codes, and signal forwarding", () => {
     return { fixture, exitCode, record, manifest };
   }
 
-  test("forwards SIGINT, SIGTERM, and SIGHUP to child, marks manifest interrupted, and leaves git clean", async () => {
-    const cases: Array<{ signal: "SIGINT" | "SIGTERM" | "SIGHUP"; expectedCode: number; initGit: boolean }> = [
-      { signal: "SIGINT", expectedCode: 130, initGit: true },
-      { signal: "SIGTERM", expectedCode: 143, initGit: false },
-      { signal: "SIGHUP", expectedCode: 129, initGit: false },
-    ];
+  if (process.platform !== "win32") {
+    test("forwards SIGINT, SIGTERM, and SIGHUP to child, marks manifest interrupted, and leaves git clean", async () => {
+      const cases: Array<{ signal: "SIGINT" | "SIGTERM" | "SIGHUP"; expectedCode: number; initGit: boolean }> = [
+        { signal: "SIGINT", expectedCode: 130, initGit: true },
+        { signal: "SIGTERM", expectedCode: 143, initGit: false },
+        { signal: "SIGHUP", expectedCode: 129, initGit: false },
+      ];
 
-    for (const { signal, expectedCode, initGit } of cases) {
-      const { fixture, exitCode, record, manifest } = await runSignalScenario(signal, { initGit });
-      expect(exitCode).toBe(expectedCode);
-      expect(record.receivedSignal).toBe(signal);
-      expect(manifest.status).toBe("interrupted");
-      expect(manifest.signal).toBe(signal);
-      expect(manifest.exit_code).toBe(expectedCode);
-      expect(typeof manifest.ended_at).toBe("string");
+      for (const { signal, expectedCode, initGit } of cases) {
+        const { fixture, exitCode, record, manifest } = await runSignalScenario(signal, { initGit });
+        expect(exitCode).toBe(expectedCode);
+        expect(record.receivedSignal).toBe(signal);
+        expect(manifest.status).toBe("interrupted");
+        expect(manifest.signal).toBe(signal);
+        expect(manifest.exit_code).toBe(expectedCode);
+        expect(typeof manifest.ended_at).toBe("string");
 
-      if (initGit) {
-        const gitStatus = await runCmd(["git", "status", "--porcelain"], {
-          cwd: fixture.projectDir,
-          env: fixture.baseEnv,
-        });
-        expect(gitStatus.exitCode).toBe(0);
-        expect(gitStatus.stdout).toBe("");
+        if (initGit) {
+          const gitStatus = await runCmd(["git", "status", "--porcelain"], {
+            cwd: fixture.projectDir,
+            env: fixture.baseEnv,
+          });
+          expect(gitStatus.exitCode).toBe(0);
+          expect(gitStatus.stdout).toBe("");
+        }
       }
-    }
-  });
-
-  test("marks manifest completed when child catches SIGINT and exits cleanly with 0", async () => {
-    const { exitCode, record, manifest } = await runSignalScenario("SIGINT", {
-      childExitCode: "0",
     });
 
-    expect(exitCode).toBe(0);
-    expect(record.receivedSignal).toBe("SIGINT");
-    expect(manifest.status).toBe("completed");
-    expect(manifest.exit_code).toBe(0);
-    expect(manifest.signal).toBeUndefined();
-  });
+    test("marks manifest completed when child catches SIGINT and exits cleanly with 0", async () => {
+      const { exitCode, record, manifest } = await runSignalScenario("SIGINT", {
+        childExitCode: "0",
+      });
+
+      expect(exitCode).toBe(0);
+      expect(record.receivedSignal).toBe("SIGINT");
+      expect(manifest.status).toBe("completed");
+      expect(manifest.exit_code).toBe(0);
+      expect(manifest.signal).toBeUndefined();
+    });
+  } else {
+    async function runWindowsInterruptionScenario(options: {
+      signal: "SIGINT" | "SIGBREAK" | "SIGTERM";
+      initGit?: boolean;
+      childExitCode?: string;
+      releaseAfterSignal?: boolean;
+    }) {
+      const fixture = await createFixture({ initGit: options.initGit ?? false });
+      const readyFile = join(fixture.homeDir, `win-ready-${options.signal}`);
+      const continueFile = join(fixture.homeDir, `win-continue-${options.signal}`);
+      const recordPath = join(fixture.homeDir, `win-record-${options.signal}.json`);
+      const driverPath = join(fixture.homeDir, `driver-${options.signal}.ts`);
+      const launchModuleUrl = JSON.stringify(resolve(REPO_ROOT, "src/runtime/launch.ts"));
+
+      await writeFile(
+        driverPath,
+        [
+          `import { readFile, writeFile } from "node:fs/promises";`,
+          `import { runSession } from ${launchModuleUrl};`,
+          `const readyFile = ${JSON.stringify(readyFile)};`,
+          `const continueFile = ${JSON.stringify(continueFile)};`,
+          `const signalName = ${JSON.stringify(options.signal)} as NodeJS.Signals;`,
+          `const releaseAfterSignal = ${JSON.stringify(Boolean(options.releaseAfterSignal))};`,
+          `const sessionPromise = runSession({`,
+          `  projectPath: ${JSON.stringify(fixture.projectDir)},`,
+          `  profile: "coding",`,
+          `  harness: "fake",`,
+          `  env: process.env,`,
+          `});`,
+          `const deadline = Date.now() + 5000;`,
+          `while (Date.now() < deadline) {`,
+          `  try {`,
+          `    const content = await readFile(readyFile, "utf8");`,
+          `    if (content.length > 0) break;`,
+          `  } catch {}`,
+          `  await new Promise((r) => setTimeout(r, 20));`,
+          `}`,
+          `process.emit(signalName);`,
+          `if (releaseAfterSignal) {`,
+          `  await new Promise((r) => setTimeout(r, 100));`,
+          `  await writeFile(continueFile, "done", "utf8");`,
+          `}`,
+          `const result = await sessionPromise;`,
+          `process.stdout.write(JSON.stringify({ exitCode: result.exitCode, status: result.manifest.status, signal: result.manifest.signal }));`,
+        ].join("\n"),
+        "utf8",
+      );
+
+      const res = await runCmd([process.execPath, driverPath], {
+        env: {
+          ...fixture.baseEnv,
+          COSPLAY_FAKE_HARNESS_WAIT_FOR_SIGNAL: "1",
+          COSPLAY_FAKE_HARNESS_READY_FILE: readyFile,
+          COSPLAY_FAKE_HARNESS_RECORD: recordPath,
+          ...(options.releaseAfterSignal
+            ? { COSPLAY_FAKE_HARNESS_CONTINUE_FILE: continueFile }
+            : {}),
+          ...(options.childExitCode !== undefined
+            ? { COSPLAY_FAKE_HARNESS_EXIT_CODE: options.childExitCode }
+            : {}),
+        },
+      });
+      expect(res.exitCode).toBe(0);
+
+      const summary = JSON.parse(res.stdout) as {
+        exitCode: number;
+        status: string;
+        signal?: string;
+      };
+      const { manifest } = await readSingleSessionManifest(fixture.xdgDataHome);
+      return { fixture, summary, manifest };
+    }
+
+    test("on Windows, SIGINT lets child finish without force-killing, preserves native exit code, records interrupted on non-zero exit, and leaves git clean", async () => {
+      const { fixture, summary, manifest } = await runWindowsInterruptionScenario({
+        signal: "SIGINT",
+        initGit: true,
+        childExitCode: "42",
+        releaseAfterSignal: true,
+      });
+
+      expect(summary).toEqual({ exitCode: 42, status: "interrupted", signal: "SIGINT" });
+      expect(manifest.status).toBe("interrupted");
+      expect(manifest.signal).toBe("SIGINT");
+      expect(manifest.exit_code).toBe(42);
+      expect(typeof manifest.ended_at).toBe("string");
+
+      const gitStatus = await runCmd(["git", "status", "--porcelain"], {
+        cwd: fixture.projectDir,
+        env: fixture.baseEnv,
+      });
+      expect(gitStatus.exitCode).toBe(0);
+      expect(gitStatus.stdout).toBe("");
+    });
+
+    test("on Windows, SIGINT marks manifest completed when child finishes cleanly with exit 0", async () => {
+      const { summary, manifest } = await runWindowsInterruptionScenario({
+        signal: "SIGINT",
+        childExitCode: "0",
+        releaseAfterSignal: true,
+      });
+
+      expect(summary).toEqual({ exitCode: 0, status: "completed" });
+      expect(manifest.status).toBe("completed");
+      expect(manifest.exit_code).toBe(0);
+      expect(manifest.signal).toBeUndefined();
+    });
+
+    test("on Windows, SIGBREAK and SIGTERM terminate the child cleanly and record interrupted status", async () => {
+      for (const signal of ["SIGBREAK", "SIGTERM"] as const) {
+        const { summary, manifest } = await runWindowsInterruptionScenario({ signal });
+        expect(summary).toEqual({ exitCode: 1, status: "interrupted", signal });
+        expect(manifest.status).toBe("interrupted");
+        expect(manifest.signal).toBe(signal);
+        expect(manifest.exit_code).toBe(1);
+      }
+    });
+  }
 });

@@ -3,6 +3,7 @@ import { lstat, mkdir, mkdtemp, readdir, realpath, rm, stat } from "node:fs/prom
 import { join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import type { CosplayPaths } from "../config/paths.ts";
+import { runCapturedProcess } from "../runtime/process.ts";
 import {
   getSkillPackageId,
   isValidSkillSegment,
@@ -334,21 +335,14 @@ async function execGit(
   delete cleanEnv.GIT_COMMON_DIR;
   cleanEnv.GIT_TERMINAL_PROMPT = "0";
 
-  const proc = Bun.spawn(
-    ["git", "-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", ...args],
+  const { stdout, stderr, exitCode } = await runCapturedProcess(
+    "git",
+    ["-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", ...args],
     {
       cwd,
       env: cleanEnv,
-      stdin: "ignore",
-      stdout: "pipe",
-      stderr: "pipe",
     },
   );
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
   return { stdout: stdout.trim(), stderr: stderr.trim(), exitCode };
 }
 
