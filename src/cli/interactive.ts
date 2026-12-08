@@ -4,6 +4,7 @@ import { inspectHarnessAdapter, listHarnesses, type ListedHarness } from "../com
 import { listProfiles } from "../commands/profile.ts";
 import { loadCosplayConfig } from "../config/load.ts";
 import { resolveCosplayPaths } from "../config/paths.ts";
+import { pathsEqual } from "../config/platform.ts";
 import { redactText } from "../diagnostics/redaction.ts";
 import { getHarnessAdapter, isSupportedHarnessId } from "../harnesses/registry.ts";
 import { listProjects, type ListedProject } from "../projects/registry.ts";
@@ -185,13 +186,13 @@ export async function runInteractiveLauncher(
     {
       value: "__cwd__",
       label: `Current directory (${callerCwd})`,
-      hint: callerCwdReal !== callerCwd ? callerCwdReal : "unregistered path",
+      hint: !pathsEqual(callerCwdReal, callerCwd) ? callerCwdReal : "unregistered path",
     },
   ];
 
   for (const proj of listedProjects) {
     const projReal = await realpath(proj.resolved_path).catch(() => resolve(proj.resolved_path));
-    if (matchedProjectAlias === undefined && projReal === callerCwdReal) {
+    if (matchedProjectAlias === undefined && pathsEqual(projReal, callerCwdReal)) {
       matchedProjectAlias = proj.alias;
     }
     const defaults: string[] = [];

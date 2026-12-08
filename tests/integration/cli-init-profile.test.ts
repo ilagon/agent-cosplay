@@ -44,13 +44,22 @@ async function makeEnv(homeSubdir = "home") {
   const root = await makeTempDir();
   const homeDir = join(root, homeSubdir);
   const xdgDataHome = join(root, "xdg-data");
+  const localAppData = join(root, "local-app-data");
   return {
     root,
     homeDir,
     xdgDataHome,
+    localAppData,
     env: {
+      ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
+      ...(process.env.COMSPEC ? { COMSPEC: process.env.COMSPEC } : {}),
+      ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
+      ...(process.env.TEMP ? { TEMP: process.env.TEMP } : {}),
+      ...(process.env.TMP ? { TMP: process.env.TMP } : {}),
       PATH: process.env.PATH ?? "/usr/bin:/bin",
       HOME: homeDir,
+      USERPROFILE: homeDir,
+      LOCALAPPDATA: localAppData,
       XDG_DATA_HOME: xdgDataHome,
     },
   };
@@ -233,6 +242,79 @@ describe("cosplay profile create & list CLI", () => {
     expect(res.exitCode).toBe(1);
     expect(res.stderr).toContain(brokenPath);
     expect(res.stderr).toContain("unknown_key");
+  });
+
+  test("profile list rejects backslash separators in profile.yaml instructions with actionable forward-slash error", async () => {
+    const { homeDir, env } = await makeEnv();
+    expect((await runCli(["init"], { env })).exitCode).toBe(0);
+    expect((await runCli(["profile", "create", "coding"], { env })).exitCode).toBe(0);
+
+    const profilePath = join(homeDir, ".cosplay", "profiles", "coding", "profile.yaml");
+    await writeFile(
+      profilePath,
+      ['schema_version: 1', 'name: coding', 'instructions: "prompts\\\\AGENTS.md"', ""].join("\n"),
+    );
+
+    const res = await runCli(["profile", "list", "--json"], { env });
+    expect(res.exitCode).toBe(1);
+    expect(res.stderr).toContain(profilePath);
+    expect(res.stderr).toContain("instructions");
+    expect(res.stderr).toContain("/");
+  });
+
+  test("CLI honors COSPLAY_DATA_DIR override and OS-native home/data directories via doctor --json", async () => {
+    const root = await makeTempDir();
+    const userProfileDir = join(root, "user-profile");
+    const ignoredHomeDir = join(root, "git-bash-home");
+    const localAppData = join(root, "local-app-data");
+    const explicitDataDir = join(root, "explicit-data-dir");
+    await mkdir(userProfileDir, { recursive: true });
+    await mkdir(ignoredHomeDir, { recursive: true });
+    await mkdir(localAppData, { recursive: true });
+
+    const baseWinSys = {
+      ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
+      ...(process.env.COMSPEC ? { COMSPEC: process.env.COMSPEC } : {}),
+      ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
+      ...(process.env.TEMP ? { TEMP: process.env.TEMP } : {}),
+      ...(process.env.TMP ? { TMP: process.env.TMP } : {}),
+      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    };
+
+    const envDefault = {
+      ...baseWinSys,
+      USERPROFILE: userProfileDir,
+      HOME: process.platform === "win32" ? ignoredHomeDir : userProfileDir,
+      LOCALAPPDATA: localAppData,
+    };
+
+    expect((await runCli(["init"], { env: envDefault })).exitCode).toBe(0);
+    const defaultDoctor = await runCli(["doctor", "--json"], { env: envDefault });
+    expect(defaultDoctor.exitCode).toBe(0);
+    const parsedDefault = JSON.parse(defaultDoctor.stdout) as {
+      paths: { configDir: string; dataDir: string };
+      env: { variables: Record<string, string> };
+    };
+    expect(parsedDefault.paths.configDir).toBe(join(userProfileDir, ".cosplay"));
+    expect(parsedDefault.paths.dataDir).toBe(
+      process.platform === "win32"
+        ? join(localAppData, "cosplay")
+        : join(userProfileDir, ".local", "share", "cosplay"),
+    );
+    expect(parsedDefault.env.variables.USERPROFILE).toBe(userProfileDir);
+    expect(parsedDefault.env.variables.LOCALAPPDATA).toBe(localAppData);
+
+    const envOverride = {
+      ...envDefault,
+      XDG_DATA_HOME: join(root, "ignored-xdg"),
+      COSPLAY_DATA_DIR: explicitDataDir,
+    };
+    const overrideDoctor = await runCli(["doctor", "--json"], { env: envOverride });
+    expect(overrideDoctor.exitCode).toBe(0);
+    const parsedOverride = JSON.parse(overrideDoctor.stdout) as {
+      paths: { dataDir: string };
+    };
+    expect(parsedOverride.paths.dataDir).toBe(explicitDataDir);
   });
 });
 

@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
@@ -10,6 +10,7 @@ import {
   listProfiles,
   parseEditorCommand,
 } from "../../src/commands/profile.ts";
+import { atomicWriteFile } from "../../src/config/atomic.ts";
 import { loadCosplayConfig, loadProfile } from "../../src/config/load.ts";
 import { resolveCosplayPaths } from "../../src/config/paths.ts";
 
@@ -134,6 +135,130 @@ describe("initCosplayConfig", () => {
     await mkdir(paths2.cosplayFile, { recursive: true });
 
     await expect(initCosplayConfig(paths2)).rejects.toThrow(paths2.cosplayFile);
+  });
+
+  test("falls back cleanly to exclusive file creation when hardlinks are unsupported (EPERM, ENOSYS, EXDEV)", async () => {
+    for (const code of ["EPERM", "ENOSYS", "EXDEV"] as const) {
+      const homeDir = await makeTempHome();
+      const paths = resolveCosplayPaths({}, homeDir);
+
+      let linkAttempts = 0;
+      const failingLink = async (): Promise<void> => {
+        linkAttempts += 1;
+        const err = new Error(`hardlink unsupported: ${code}`) as NodeJS.ErrnoException;
+        err.code = code;
+        throw err;
+      };
+
+      const first = await initCosplayConfig(paths, { linkFn: failingLink });
+      expect(linkAttempts).toBe(4);
+      expect(first.created).toHaveLength(5);
+      expect(first.skipped).toEqual([]);
+      expect((await loadCosplayConfig(paths.cosplayFile)).schema_version).toBe(1);
+
+      // No leftover .tmp files
+      const entries = await readdir(paths.configDir);
+      expect(entries.filter((name) => name.endsWith(".tmp"))).toEqual([]);
+
+      // Existing user files remain untouched on subsequent runs even with failing linkFn
+      const customContent = "# user custom\nschema_version: 1\n";
+      await writeFile(paths.cosplayFile, customContent, "utf8");
+      const second = await initCosplayConfig(paths, { linkFn: failingLink });
+      expect(second.created).toEqual([]);
+      expect(second.skipped).toHaveLength(5);
+      expect(await readFile(paths.cosplayFile, "utf8")).toBe(customContent);
+    }
+  });
+});
+
+describe("atomicWriteFile", () => {
+  test("retries boundedly on transient Windows EPERM, EACCES, and EBUSY rename errors and succeeds once lock clears", async () => {
+    const dir = await makeTempHome();
+    const target = join(dir, "config.yaml");
+    const transientCodes = ["EPERM", "EACCES", "EBUSY"] as const;
+
+    let calls = 0;
+    const delays: number[] = [];
+    await atomicWriteFile(target, "schema_version: 1\n", {
+      platform: "win32",
+      maxAttempts: 5,
+      baseDelayMs: 5,
+      sleepFn: async (ms) => {
+        delays.push(ms);
+      },
+      renameFn: async (from, to) => {
+        calls += 1;
+        if (calls <= transientCodes.length) {
+          const err = new Error(`transient ${transientCodes[calls - 1]}`) as NodeJS.ErrnoException;
+          err.code = transientCodes[calls - 1];
+          throw err;
+        }
+        await rename(from, to);
+      },
+    });
+
+    expect(calls).toBe(4);
+    expect(delays).toEqual([5, 10, 15]);
+    expect(await readFile(target, "utf8")).toBe("schema_version: 1\n");
+    expect((await readdir(dir)).filter((e) => e.endsWith(".tmp"))).toEqual([]);
+  });
+
+  test("stops after bounded attempts when transient error persists, cleans up temp file, and does not retry on POSIX or non-transient errors", async () => {
+    const dir = await makeTempHome();
+    const target = join(dir, "persisted-fail.yaml");
+
+    let winAttempts = 0;
+    await expect(
+      atomicWriteFile(target, "data\n", {
+        platform: "win32",
+        maxAttempts: 3,
+        baseDelayMs: 1,
+        sleepFn: async () => {},
+        renameFn: async () => {
+          winAttempts += 1;
+          const err = new Error("busy") as NodeJS.ErrnoException;
+          err.code = "EBUSY";
+          throw err;
+        },
+      }),
+    ).rejects.toThrow("busy");
+    expect(winAttempts).toBe(3);
+    expect((await readdir(dir)).filter((e) => e.endsWith(".tmp"))).toEqual([]);
+
+    // Non-transient error fails immediately on Windows
+    let nonTransientAttempts = 0;
+    await expect(
+      atomicWriteFile(target, "data\n", {
+        platform: "win32",
+        maxAttempts: 5,
+        sleepFn: async () => {},
+        renameFn: async () => {
+          nonTransientAttempts += 1;
+          const err = new Error("missing") as NodeJS.ErrnoException;
+          err.code = "ENOENT";
+          throw err;
+        },
+      }),
+    ).rejects.toThrow("missing");
+    expect(nonTransientAttempts).toBe(1);
+
+    // POSIX does not retry EPERM
+    let posixAttempts = 0;
+    await expect(
+      atomicWriteFile(target, "data\n", {
+        platform: "linux",
+        maxAttempts: 5,
+        sleepFn: async () => {},
+        renameFn: async () => {
+          posixAttempts += 1;
+          const err = new Error("eperm") as NodeJS.ErrnoException;
+          err.code = "EPERM";
+          throw err;
+        },
+      }),
+    ).rejects.toThrow("eperm");
+    expect(posixAttempts).toBe(1);
+    expect((await readdir(dir)).filter((e) => e.endsWith(".tmp"))).toEqual([]);
   });
 });
 

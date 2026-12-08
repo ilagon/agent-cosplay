@@ -5,6 +5,7 @@ import { stringify as stringifyYaml } from "yaml";
 import { atomicWriteFile } from "../config/atomic.ts";
 import { loadCosplayConfig, loadProfile } from "../config/load.ts";
 import { resolveCosplayPaths, type CosplayPaths } from "../config/paths.ts";
+import { pathsEqual } from "../config/platform.ts";
 import { ProfileNameSchema } from "../config/schemas.ts";
 import {
   createClackPromptAdapter,
@@ -49,7 +50,7 @@ export function assertValidProfileName(name: string, profilesDir: string): strin
 
   const root = resolve(profilesDir);
   const target = resolve(root, name);
-  if (dirname(target) !== root) {
+  if (!pathsEqual(dirname(target), root)) {
     throw new Error(`Invalid profile name "${name}": resolved path escapes ${root}.`);
   }
 

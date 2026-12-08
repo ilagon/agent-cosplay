@@ -5,6 +5,7 @@ import {
   resolveRelativeToFile,
   type CosplayPaths,
 } from "../config/paths.ts";
+import { isUncPath, isWindowsDrivePath, pathsEqual } from "../config/platform.ts";
 import {
   validateDirectoryRealPath,
   type ProjectEntry,
@@ -58,8 +59,14 @@ export function isExplicitPath(target: string): boolean {
     target === "~" ||
     target.startsWith("./") ||
     target.startsWith("../") ||
+    target.startsWith(".\\") ||
+    target.startsWith("..\\") ||
     target.startsWith("/") ||
+    target.startsWith("\\") ||
     target.startsWith("~/") ||
+    target.startsWith("~\\") ||
+    isWindowsDrivePath(target) ||
+    isUncPath(target) ||
     target.includes("/") ||
     target.includes("\\")
   );
@@ -119,7 +126,7 @@ export async function resolveProjectTarget(
         localRealPath = await realpath(localCandidate).catch(() => null);
       }
 
-      if (localRealPath !== aliasRealPath) {
+      if (localRealPath === null || !pathsEqual(localRealPath, aliasRealPath)) {
         throw new Error(
           `Ambiguous target "${target}": matches both registered project alias "${target}" (${aliasRealPath}) and local path "${localCandidate}". Use "./${target}" for the local path, or pass the explicit path "${aliasRealPath}".`,
         );
