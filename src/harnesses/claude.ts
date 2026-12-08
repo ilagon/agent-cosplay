@@ -5,25 +5,27 @@ import {
   mkdir,
   readdir,
   readFile,
-  readlink,
   stat,
-  symlink,
 } from "node:fs/promises";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { delimiter, dirname, join, resolve } from "node:path";
 import { atomicWriteFile } from "../config/atomic.ts";
-import { getEnvValue, resolveHomeDir } from "../config/platform.ts";
+import { getEnvValue, isWindowsPlatform, resolveHomeDir } from "../config/platform.ts";
+import { isHardlinkedFileStat } from "../runtime/compiler.ts";
 import { resolveExecutable, runCapturedProcess } from "../runtime/process.ts";
-import { isPathStrictlyInside } from "../skills/validate.ts";
-import type {
-  AmbientSource,
-  Capabilities,
-  Diagnostic,
-  DryRunValidationContext,
-  HarnessAdapter,
-  HarnessInstallation,
-  LaunchContext,
-  LaunchSpec,
+import { isPathStrictlyInside, scanSkillEntries } from "../skills/validate.ts";
+import {
+  buildPlatformVerification,
+  type AmbientSource,
+  type Capabilities,
+  type Diagnostic,
+  type DryRunValidationContext,
+  type HarnessAdapter,
+  type HarnessInstallation,
+  type LaunchContext,
+  type LaunchSpec,
 } from "./adapter.ts";
+
+export const CLAUDE_VERIFIED_PLATFORMS: readonly NodeJS.Platform[] = ["darwin"];
 import type { EnvMap, SessionManifest } from "../types.ts";
 
 const RESERVED_LONG_FLAGS: ReadonlySet<string> = new Set([
@@ -327,50 +329,34 @@ async function readUserStatusLine(settingsPath: string): Promise<Record<string, 
 async function copyDirectoryWithoutHardlinks(
   srcDir: string,
   destDir: string,
-  destRoot: string = resolve(destDir),
 ): Promise<void> {
-  const srcRoot = resolve(srcDir);
-  const currentDest = resolve(destDir);
-  await mkdir(currentDest, { recursive: true });
+  const { entries } = await scanSkillEntries(srcDir);
+  const destRoot = resolve(destDir);
+  await mkdir(destRoot, { recursive: true });
 
-  const entries = (await readdir(srcRoot)).sort(compareStrings);
-  for (const name of entries) {
-    const srcEntry = join(srcRoot, name);
-    const destEntry = resolve(currentDest, name);
+  for (const entry of entries) {
+    const destEntry = resolve(destRoot, ...entry.relPath.split("/"));
     if (!isPathStrictlyInside(destRoot, destEntry)) {
-      throw new Error(`Unsafe skill path "${name}" escaped destination directory "${destRoot}".`);
+      throw new Error(
+        `Unsafe skill path "${entry.relPath}" escaped destination directory "${destRoot}".`,
+      );
     }
 
-    const info = await lstat(srcEntry);
-    if (info.isDirectory()) {
-      await copyDirectoryWithoutHardlinks(srcEntry, destEntry, destRoot);
-    } else if (info.isFile()) {
+    if (entry.kind === "dir") {
+      await mkdir(destEntry, { recursive: true });
+    } else {
       await mkdir(dirname(destEntry), { recursive: true });
-      await copyFile(srcEntry, destEntry);
-      const isExecutable = (info.mode & 0o111) !== 0;
-      await chmod(destEntry, isExecutable ? 0o755 : 0o644);
+      await copyFile(entry.absPath, destEntry);
+      if (!isWindowsPlatform()) {
+        await chmod(destEntry, entry.executable ? 0o755 : 0o644);
+      }
 
-      const destInfo = await lstat(destEntry);
-      if (destInfo.ino === info.ino || destInfo.nlink !== 1) {
+      const [srcInfo, destInfo] = await Promise.all([lstat(entry.absPath), lstat(destEntry)]);
+      if (isHardlinkedFileStat(srcInfo, destInfo)) {
         throw new Error(
-          `Materialized plugin skill file "${destEntry}" appears hardlinked to "${srcEntry}"; aborting.`,
+          `Materialized plugin skill file "${destEntry}" appears hardlinked to "${entry.absPath}"; aborting.`,
         );
       }
-    } else if (info.isSymbolicLink()) {
-      const linkTarget = await readlink(srcEntry);
-      if (isAbsolute(linkTarget)) {
-        throw new Error(
-          `Absolute symlink "${linkTarget}" inside skill directory "${srcRoot}" is not allowed.`,
-        );
-      }
-      const resolvedTarget = resolve(dirname(destEntry), linkTarget);
-      if (!isPathStrictlyInside(destRoot, resolvedTarget)) {
-        throw new Error(
-          `Symlink "${name}" -> "${linkTarget}" escapes plugin skill directory "${destRoot}".`,
-        );
-      }
-      await mkdir(dirname(destEntry), { recursive: true });
-      await symlink(linkTarget, destEntry);
     }
   }
 }
@@ -552,6 +538,8 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
   ): Promise<Capabilities> {
     return {
       strictIsolation: true,
+      verifiedPlatforms: CLAUDE_VERIFIED_PLATFORMS,
+      platformVerification: buildPlatformVerification(this.id, CLAUDE_VERIFIED_PLATFORMS),
       notes:
         "Strict isolation via --setting-sources project,local, compiled --plugin-dir, --append-system-prompt-file, and --settings (autoMemoryEnabled: false). Shared native auth; no $HOME or config mutation.",
     };
@@ -618,14 +606,14 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     });
 
     // 5. Env-injected plugin dirs (CLAUDE_CODE_PLUGIN_DIRS)
-    for (const pluginDir of parseDelimitedEnvPaths(env.CLAUDE_CODE_PLUGIN_DIRS)) {
+    for (const pluginDir of parseDelimitedEnvPaths(getEnvValue(env, "CLAUDE_CODE_PLUGIN_DIRS"))) {
       sources.push(
         await inspectEnvPluginSource(pluginDir, "CLAUDE_CODE_PLUGIN_DIRS", "env-plugin-dirs"),
       );
     }
 
     // 6. Orca hook plugin dir (ORCA_CLAUDE_HOOK_PLUGIN_DIR)
-    const orcaHookDir = env.ORCA_CLAUDE_HOOK_PLUGIN_DIR?.trim();
+    const orcaHookDir = getEnvValue(env, "ORCA_CLAUDE_HOOK_PLUGIN_DIR")?.trim();
     if (orcaHookDir && orcaHookDir.length > 0) {
       sources.push(
         await inspectEnvPluginSource(
@@ -808,7 +796,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
             `Unsafe visible skill name "${skill.visibleName}" escaped plugin skills directory.`,
           );
         }
-        await copyDirectoryWithoutHardlinks(skill.path, destSkillDir, destSkillDir);
+        await copyDirectoryWithoutHardlinks(skill.path, destSkillDir);
       }
     }
 
@@ -851,7 +839,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     args.push("--settings", settingsPath);
 
     // Orca compatibility: pass verified hooks-only ORCA_CLAUDE_HOOK_PLUGIN_DIR when present on disk.
-    const orcaHookDir = context.env.ORCA_CLAUDE_HOOK_PLUGIN_DIR?.trim();
+    const orcaHookDir = getEnvValue(context.env, "ORCA_CLAUDE_HOOK_PLUGIN_DIR")?.trim();
     if (orcaHookDir && orcaHookDir.length > 0) {
       const orcaStat = await stat(orcaHookDir).catch(() => null);
       if (orcaStat?.isDirectory()) {

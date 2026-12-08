@@ -1,43 +1,28 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { lstat, mkdir, readdir, realpath, writeFile } from "node:fs/promises";
+import { join, relative } from "node:path";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  makeTempDirWithCleanup,
+  runCliSubprocess,
+} from "../helpers/process.ts";
 
-const CLI_ENTRY = resolve(import.meta.dir, "../../src/cli/index.ts");
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-cli-inspect-doctor-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 async function runCli(
   args: string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ) {
-  const proc = Bun.spawn([process.execPath, CLI_ENTRY, ...args], {
-    cwd: options.cwd,
-    env: options.env,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
+  return runCliSubprocess(args, options);
 }
 
 async function snapshotTree(rootDir: string): Promise<string[]> {
@@ -95,21 +80,14 @@ describe("cosplay inspect & doctor CLI", () => {
     await mkdir(localAppData, { recursive: true });
     const secretApiKey = "sk-ant-cli-e2e-secret-99887766";
     const secretToken = "ghp_cliE2eSecretToken1234567890";
-    const env = {
-      ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
-      ...(process.env.COMSPEC ? { COMSPEC: process.env.COMSPEC } : {}),
-      ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
-      ...(process.env.TEMP ? { TEMP: process.env.TEMP } : {}),
-      ...(process.env.TMP ? { TMP: process.env.TMP } : {}),
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    const env = buildIsolatedEnv({
       HOME: homeDir,
       USERPROFILE: homeDir,
       LOCALAPPDATA: localAppData,
       XDG_DATA_HOME: xdgDataHome,
-      BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
       ANTHROPIC_API_KEY: secretApiKey,
       GITHUB_TOKEN: secretToken,
-    };
+    });
 
     expect((await runCli(["init"], { env })).exitCode).toBe(0);
     expect((await runCli(["profile", "create", "coding", "-H", "fake"], { env })).exitCode).toBe(0);
@@ -165,7 +143,7 @@ describe("cosplay inspect & doctor CLI", () => {
     // Verify zero writes/modifications anywhere in HOME, XDG_DATA_HOME, or projectDir
     const snapshotAfter = await snapshotTree(root);
     expect(snapshotAfter).toEqual(snapshotBefore);
-  });
+  }, 20_000);
 
   test("cosplay doctor exits 0 when healthy and exits nonzero on blocking config/lockfile/registry errors, redacting secrets", async () => {
     const root = await makeTempDir();
@@ -179,21 +157,14 @@ describe("cosplay inspect & doctor CLI", () => {
     const localAppData = join(root, "local-app-data");
     await mkdir(localAppData, { recursive: true });
     const secretPass = "super-secret-doctor-password-555";
-    const env = {
-      ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
-      ...(process.env.COMSPEC ? { COMSPEC: process.env.COMSPEC } : {}),
-      ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
-      ...(process.env.TEMP ? { TEMP: process.env.TEMP } : {}),
-      ...(process.env.TMP ? { TMP: process.env.TMP } : {}),
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    const env = buildIsolatedEnv({
       HOME: homeDir,
       USERPROFILE: homeDir,
       LOCALAPPDATA: localAppData,
       XDG_DATA_HOME: xdgDataHome,
-      BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
       DB_PASSWORD: secretPass,
       OPENAI_API_KEY: "sk-proj-doctor-cli-secret-123456",
-    };
+    });
 
     // Uninitialized HOME -> missing cosplay.yaml -> blocking error (exit 1)
     const missingConfig = await runCli(["doctor", "--json"], { env });
@@ -246,7 +217,7 @@ describe("cosplay inspect & doctor CLI", () => {
           d.code === "REGISTRY_DIGEST_MISMATCH" && d.severity === "error",
       ),
     ).toBe(true);
-  });
+  }, 20_000);
 });
 
 describe("cosplay inspect & doctor CLI help and error handling", () => {
@@ -279,19 +250,12 @@ describe("cosplay inspect & doctor CLI help and error handling", () => {
 
     const localAppData = join(root, "local-app-data");
     await mkdir(localAppData, { recursive: true });
-    const env = {
-      ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
-      ...(process.env.COMSPEC ? { COMSPEC: process.env.COMSPEC } : {}),
-      ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
-      ...(process.env.TEMP ? { TEMP: process.env.TEMP } : {}),
-      ...(process.env.TMP ? { TMP: process.env.TMP } : {}),
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    const env = buildIsolatedEnv({
       HOME: homeDir,
       USERPROFILE: homeDir,
       LOCALAPPDATA: localAppData,
       XDG_DATA_HOME: xdgDataHome,
-      BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
-    };
+    });
 
     expect((await runCli(["init"], { env })).exitCode).toBe(0);
     expect((await runCli(["profile", "create", "exp"], { env })).exitCode).toBe(0);

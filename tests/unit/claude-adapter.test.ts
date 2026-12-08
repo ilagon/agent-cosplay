@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, lstat, mkdir, readFile, symlink, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import type { LoadedProfile } from "../../src/config/load.ts";
+import { pathsEqual } from "../../src/config/platform.ts";
 import type { DryRunValidationContext, LaunchContext } from "../../src/harnesses/adapter.ts";
 import { ClaudeCodeAdapter } from "../../src/harnesses/claude.ts";
 import {
@@ -10,43 +10,46 @@ import {
   getSupportedHarnessIds,
   listHarnessAdapters,
 } from "../../src/harnesses/registry.ts";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  createDirectoryLink,
+  createExecutableShim,
+  makeTempDirWithCleanup,
+} from "../helpers/process.ts";
 
+const IS_WINDOWS = process.platform === "win32";
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-claude-unit-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 async function writeFakeClaudeShim(
   dir: string,
   options: { name?: string; versionOutput?: string; exitCode?: number } = {},
 ): Promise<string> {
-  const binPath = join(dir, options.name ?? "claude");
   const versionOutput = options.versionOutput ?? "2.1.337 (Claude Code)";
   const exitCode = options.exitCode ?? 0;
-  const script = [
-    "#!/bin/sh",
-    'if [ "$1" = "--version" ]; then',
-    `  printf '%s\\n' ${JSON.stringify(versionOutput)}`,
-    `  exit ${exitCode}`,
-    "fi",
-    "exit 0",
+  const scriptContent = [
+    "const args = process.argv.slice(2);",
+    'if (args[0] === "--version") {',
+    `  process.stdout.write(${JSON.stringify(`${versionOutput}\n`)});`,
+    `  process.exit(${exitCode});`,
+    "}",
+    "process.exit(0);",
     "",
   ].join("\n");
-  await writeFile(binPath, script, "utf8");
-  await chmod(binPath, 0o755);
-  return binPath;
+  const shim = await createExecutableShim({
+    dir,
+    name: options.name ?? "claude",
+    scriptContent,
+  });
+  return shim.executablePath;
 }
 
 describe("harness registry", () => {
@@ -78,11 +81,13 @@ describe("ClaudeCodeAdapter detection and capabilities", () => {
     });
 
     const adapter = new ClaudeCodeAdapter();
-    const installation = await adapter.detect({
+    const env = buildIsolatedEnv({
       HOME: dir,
+      USERPROFILE: dir,
       PATH: "",
       COSPLAY_CLAUDE_BIN: binPath,
     });
+    const installation = await adapter.detect(env);
 
     expect(installation).toEqual({
       id: "claude",
@@ -90,9 +95,26 @@ describe("ClaudeCodeAdapter detection and capabilities", () => {
       version: "2.1.337",
     });
 
-    const caps = await adapter.capabilities(installation!, { HOME: dir });
+    const caps = await adapter.capabilities(installation!, env);
     expect(caps.strictIsolation).toBe(true);
     expect(caps.notes).toBeDefined();
+
+    if (IS_WINDOWS) {
+      // Extensionless Windows backslash override resolves .cmd via PATHEXT
+      const withoutExt = binPath.replace(/\.cmd$/i, "");
+      const resolvedNoExt = await adapter.detect(
+        buildIsolatedEnv({
+          HOME: dir,
+          USERPROFILE: dir,
+          PATH: "",
+          COSPLAY_CLAUDE_BIN: withoutExt,
+        }),
+      );
+      expect(resolvedNoExt).not.toBeNull();
+      expect(resolvedNoExt?.id).toBe("claude");
+      expect(resolvedNoExt?.version).toBe("2.1.337");
+      expect(pathsEqual(resolvedNoExt!.executable, binPath)).toBe(true);
+    }
   });
 
   test("detects claude on PATH when COSPLAY_CLAUDE_BIN is not set", async () => {
@@ -104,40 +126,52 @@ describe("ClaudeCodeAdapter detection and capabilities", () => {
     });
 
     const adapter = new ClaudeCodeAdapter();
-    const installation = await adapter.detect({
-      HOME: dir,
-      PATH: binDir,
-    });
+    const installation = await adapter.detect(
+      buildIsolatedEnv({
+        HOME: dir,
+        USERPROFILE: dir,
+        PATH: binDir,
+      }),
+    );
 
-    expect(installation).toEqual({
-      id: "claude",
-      executable: binPath,
-      version: "2.1.332",
-    });
+    expect(installation).not.toBeNull();
+    expect(installation?.id).toBe("claude");
+    expect(installation?.version).toBe("2.1.332");
+    expect(pathsEqual(installation!.executable, binPath)).toBe(true);
   });
 
   test("returns null when binary is missing, non-executable, or --version fails", async () => {
     const dir = await makeTempDir();
     const adapter = new ClaudeCodeAdapter();
 
-    expect(await adapter.detect({ HOME: dir, PATH: dir })).toBeNull();
     expect(
-      await adapter.detect({
-        HOME: dir,
-        PATH: "",
-        COSPLAY_CLAUDE_BIN: join(dir, "does-not-exist"),
-      }),
+      await adapter.detect(buildIsolatedEnv({ HOME: dir, USERPROFILE: dir, PATH: dir })),
+    ).toBeNull();
+    expect(
+      await adapter.detect(
+        buildIsolatedEnv({
+          HOME: dir,
+          USERPROFILE: dir,
+          PATH: "",
+          COSPLAY_CLAUDE_BIN: join(dir, "does-not-exist"),
+        }),
+      ),
     ).toBeNull();
 
     const nonExec = join(dir, "claude-noexec");
     await writeFile(nonExec, "#!/bin/sh\necho 2.1.0\n", "utf8");
-    await chmod(nonExec, 0o644);
+    if (!IS_WINDOWS) {
+      await chmod(nonExec, 0o644);
+    }
     expect(
-      await adapter.detect({
-        HOME: dir,
-        PATH: "",
-        COSPLAY_CLAUDE_BIN: nonExec,
-      }),
+      await adapter.detect(
+        buildIsolatedEnv({
+          HOME: dir,
+          USERPROFILE: dir,
+          PATH: "",
+          COSPLAY_CLAUDE_BIN: nonExec,
+        }),
+      ),
     ).toBeNull();
 
     const failing = await writeFakeClaudeShim(dir, {
@@ -145,11 +179,14 @@ describe("ClaudeCodeAdapter detection and capabilities", () => {
       exitCode: 1,
     });
     expect(
-      await adapter.detect({
-        HOME: dir,
-        PATH: "",
-        COSPLAY_CLAUDE_BIN: failing,
-      }),
+      await adapter.detect(
+        buildIsolatedEnv({
+          HOME: dir,
+          USERPROFILE: dir,
+          PATH: "",
+          COSPLAY_CLAUDE_BIN: failing,
+        }),
+      ),
     ).toBeNull();
   });
 });
@@ -192,10 +229,10 @@ describe("ClaudeCodeAdapter ambient enumeration and fail-closed Orca plugin chec
     await mkdir(join(orcaAgentViewDir, ".claude-plugin"), { recursive: true });
     await mkdir(join(orcaHookPluginDir, ".claude-plugin"), { recursive: true });
 
-    // Real global skill + symlinked ~/.agents/skills entry
+    // Real global skill + linked ~/.agents/skills entry
     await createSkillDir(join(claudeDir, "skills"), "direct-user-skill");
     const externalSkill = await createSkillDir(agentsSkillDir, "symlinked-agent-skill");
-    await symlink(externalSkill, join(claudeDir, "skills", "symlinked-agent-skill"));
+    await createDirectoryLink(externalSkill, join(claudeDir, "skills", "symlinked-agent-skill"));
 
     await writeFile(join(claudeDir, "CLAUDE.md"), "# Global user instructions\n", "utf8");
     await writeFile(join(claudeDir, "rules", "style.md"), "# Style rule\n", "utf8");
@@ -303,12 +340,12 @@ describe("ClaudeCodeAdapter ambient enumeration and fail-closed Orca plugin chec
     expect(diags2.some((d) => d.severity === "error" && d.remediation)).toBe(true);
     expect(diags2.map((d) => d.message).join("\n")).toContain("CLAUDE_CODE_PLUGIN_DIRS");
 
-    // 3. Symlinked skills entry inside env plugin dir
+    // 3. Linked skills entry inside env plugin dir
     const symlinkPlugin = join(root, "symlink-plugin");
     const externalSkills = join(root, "external-skills");
     await mkdir(symlinkPlugin, { recursive: true });
     await createSkillDir(externalSkills, "sym-leak");
-    await symlink(externalSkills, join(symlinkPlugin, "skills"));
+    await createDirectoryLink(externalSkills, join(symlinkPlugin, "skills"));
     const diags3 = await adapter.validateDryRun(
       baseCtx({ CLAUDE_CODE_PLUGIN_DIRS: symlinkPlugin }),
     );
@@ -797,8 +834,133 @@ describe("ClaudeCodeAdapter prepare() launch spec and runtime materialization", 
         skillsDir,
         skills: [],
         nativeArgs: [],
-        env: { HOME: homeDir, ORCA_CLAUDE_HOOK_PLUGIN_DIR: badOrcaDir },
+        env: { HOME: homeDir, USERPROFILE: homeDir, ORCA_CLAUDE_HOOK_PLUGIN_DIR: badOrcaDir },
       }),
     ).rejects.toThrow(/ORCA_CLAUDE_HOOK_PLUGIN_DIR/);
+  });
+
+  test("resolves home via USERPROFILE precedence and case-insensitive plugin env vars on Windows", async () => {
+    if (!IS_WINDOWS) {
+      return;
+    }
+    const root = await makeTempDir();
+    const userProfileHome = join(root, "userprofile-home");
+    const gitBashHome = join(root, "gitbash-home");
+    const projectDir = join(root, "project");
+    const orcaDir = join(root, "orca-leaky");
+
+    await createSkillDir(join(userProfileHome, ".claude", "skills"), "win-profile-skill");
+    await createSkillDir(join(gitBashHome, ".claude", "skills"), "gitbash-only-skill");
+    await createSkillDir(join(orcaDir, "skills"), "mixed-case-leak");
+    await mkdir(projectDir, { recursive: true });
+
+    const adapter = new ClaudeCodeAdapter();
+    const sources = await adapter.inspectAmbient(
+      {
+        USERPROFILE: userProfileHome,
+        HOME: gitBashHome,
+        orca_claude_hook_plugin_dir: orcaDir,
+      },
+      projectDir,
+    );
+
+    const userSkills = sources.find((s) => s.category === "user-skills");
+    expect(userSkills?.entries).toEqual(["win-profile-skill"]);
+    const orcaSource = sources.find((s) => s.category === "orca-hook-plugin");
+    expect(orcaSource?.status).toBe("blocking");
+    expect(orcaSource?.entries).toEqual(["mixed-case-leak"]);
+  });
+
+  test("materializes plugin skills without creating symlinks (dereferencing internal relative file symlinks into regular files)", async () => {
+    const root = await makeTempDir();
+    const homeDir = join(root, "home");
+    const projectDir = join(root, "project");
+    const profileDir = join(root, "profile");
+    const envDir = join(root, "compiled-env");
+    const skillsDir = join(envDir, "skills");
+    const runtimeDir = join(root, "session-runtime");
+
+    await mkdir(homeDir, { recursive: true });
+    await mkdir(projectDir, { recursive: true });
+    await mkdir(profileDir, { recursive: true });
+    await mkdir(skillsDir, { recursive: true });
+    await mkdir(runtimeDir, { recursive: true });
+
+    const compiledSkillPath = await createSkillDir(skillsDir, "portable-skill");
+    await mkdir(join(compiledSkillPath, "references"), { recursive: true });
+    await mkdir(join(compiledSkillPath, "scripts"), { recursive: true });
+    await writeFile(join(compiledSkillPath, "references", "guide.md"), "# Portable Guide\n", "utf8");
+    const scriptFile = join(compiledSkillPath, "scripts", "run.sh");
+    await writeFile(scriptFile, "#!/bin/sh\necho ok\n", "utf8");
+    if (!IS_WINDOWS) {
+      await chmod(scriptFile, 0o755);
+      await symlink("references/guide.md", join(compiledSkillPath, "guide-link.md"));
+    }
+
+    const adapter = new ClaudeCodeAdapter();
+    await adapter.prepare({
+      sessionId: "sess-no-symlink",
+      installation: { id: "claude", executable: "/opt/bin/claude", version: "2.1.337" },
+      profile: makeFakeProfile(profileDir, { name: "coding" }),
+      projectRealPath: projectDir,
+      runtimeDir,
+      environment: {
+        profileName: "coding",
+        profileSnapshotHash: "sha256:" + "a".repeat(64),
+        harnessId: "claude",
+        harnessVersion: "2.1.337",
+        adapterVersion: "0.1.0",
+        cacheKey: "sha256:" + "b".repeat(64),
+        contentHash: "b".repeat(64),
+        environmentDir: envDir,
+        metadataFile: join(envDir, "environment.json"),
+        instructionSources: [],
+        skillsDir,
+        skills: [
+          {
+            id: "local/portable-skill",
+            package: "local",
+            visibleName: "portable-skill",
+            frontmatterName: "portable-skill",
+            revision: "rev1",
+            integrity: "sha256:" + "c".repeat(64),
+            origin: "profile",
+            path: compiledSkillPath,
+          },
+        ],
+        cacheHit: false,
+      },
+      skillsDir,
+      skills: [
+        {
+          id: "local/portable-skill",
+          package: "local",
+          visibleName: "portable-skill",
+          frontmatterName: "portable-skill",
+          revision: "rev1",
+          integrity: "sha256:" + "c".repeat(64),
+          origin: "profile",
+          path: compiledSkillPath,
+        },
+      ],
+      nativeArgs: [],
+      env: { HOME: homeDir, USERPROFILE: homeDir },
+    });
+
+    const destSkillDir = join(runtimeDir, "plugin", "skills", "portable-skill");
+    const copiedGuide = join(destSkillDir, "references", "guide.md");
+    expect((await lstat(copiedGuide)).isFile()).toBe(true);
+    expect(await readFile(copiedGuide, "utf8")).toBe("# Portable Guide\n");
+
+    if (!IS_WINDOWS) {
+      const copiedLink = join(destSkillDir, "guide-link.md");
+      const linkStat = await lstat(copiedLink);
+      expect(linkStat.isSymbolicLink()).toBe(false);
+      expect(linkStat.isFile()).toBe(true);
+      expect(await readFile(copiedLink, "utf8")).toBe("# Portable Guide\n");
+
+      const copiedScriptStat = await lstat(join(destSkillDir, "scripts", "run.sh"));
+      expect((copiedScriptStat.mode & 0o111) !== 0).toBe(true);
+    }
   });
 });

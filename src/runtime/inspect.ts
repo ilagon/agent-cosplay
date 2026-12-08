@@ -9,12 +9,15 @@ import {
   redactValue,
   type RedactedEnvSummary,
 } from "../diagnostics/redaction.ts";
-import type {
-  AmbientSource,
-  Capabilities,
-  Diagnostic,
-  HarnessAdapter,
-  HarnessInstallation,
+import {
+  formatPlatformDisplayName,
+  resolvePlatformVerification,
+  type AmbientSource,
+  type Capabilities,
+  type Diagnostic,
+  type HarnessAdapter,
+  type HarnessInstallation,
+  type PlatformVerification,
 } from "../harnesses/adapter.ts";
 import { getHarnessAdapter } from "../harnesses/registry.ts";
 import { loadProjectsConfig } from "../projects/registry.ts";
@@ -83,6 +86,7 @@ export interface InspectHarnessSummary {
   readonly installation: HarnessInstallation | null;
   readonly capabilities: Capabilities | null;
   readonly isolationStatus: IsolationStatus;
+  readonly platformVerification: PlatformVerification | null;
 }
 
 export interface InspectSessionResult {
@@ -105,6 +109,7 @@ export interface InspectSessionOptions {
   readonly nativeArgs?: readonly string[];
   readonly cwd?: string;
   readonly env?: EnvMap;
+  readonly platform?: NodeJS.Platform;
   readonly getAdapter?: (harnessId: string) => HarnessAdapter;
 }
 
@@ -272,6 +277,7 @@ export async function inspectSession(
   options: InspectSessionOptions,
 ): Promise<InspectSessionResult> {
   const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
   const callerCwd = options.cwd ?? process.cwd();
   const paths = resolveCosplayPaths(env);
   const getAdapter = options.getAdapter ?? getHarnessAdapter;
@@ -407,6 +413,7 @@ export async function inspectSession(
   }
 
   const isolationStatus = classifyIsolationStatus(installation, capabilities);
+  const platformVerification = resolvePlatformVerification(adapter.id, capabilities, platform);
   if (installation !== null && (isolationStatus === "unsupported" || isolationStatus === "unverified")) {
     const notesSuffix = capabilities?.notes ? `: ${capabilities.notes}` : "";
     diagnostics.push({
@@ -417,6 +424,16 @@ export async function inspectSession(
           : "STRICT_ISOLATION_UNSUPPORTED",
       message: `Harness "${adapter.id}" (${installation.version}) has ${isolationStatus} strict profile isolation${notesSuffix}.`,
       remediation: `Strict launches are blocked for "${adapter.id}". Switch to a verified harness with -H <harness> or check docs/harness-compatibility.md.`,
+    });
+  } else if (platformVerification?.status === "unverified") {
+    const osLabel = formatPlatformDisplayName(platformVerification.platform);
+    diagnostics.push({
+      severity: "warning",
+      code: "HARNESS_PLATFORM_UNVERIFIED",
+      message:
+        platformVerification.warning ??
+        `Strict isolation for "${adapter.id}" is unverified on ${osLabel}.`,
+      remediation: `Strict isolation checks remain active, but live "${adapter.id}" behavior on ${osLabel} has not yet been empirically verified. See docs/harness-compatibility.md.`,
     });
   }
 
@@ -547,6 +564,7 @@ export async function inspectSession(
       installation,
       capabilities,
       isolationStatus,
+      platformVerification,
     },
     instructions,
     skills: skillItems,

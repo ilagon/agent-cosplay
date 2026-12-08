@@ -1,5 +1,10 @@
 import type { Command } from "commander";
-import type { HarnessAdapter } from "../harnesses/adapter.ts";
+import {
+  formatPlatformDisplayName,
+  resolvePlatformVerification,
+  type HarnessAdapter,
+  type PlatformVerification,
+} from "../harnesses/adapter.ts";
 import { listHarnessAdapters } from "../harnesses/registry.ts";
 import type { EnvMap } from "../types.ts";
 
@@ -11,12 +16,19 @@ export interface ListedHarness {
   readonly version: string | null;
   readonly executable: string | null;
   readonly strictIsolation: boolean;
+  readonly platformVerification: PlatformVerification | null;
+  readonly warning: string | null;
   readonly notes: string | null;
+}
+
+export interface InspectHarnessAdapterOptions {
+  readonly platform?: NodeJS.Platform;
 }
 
 export async function inspectHarnessAdapter(
   adapter: HarnessAdapter,
   env: EnvMap = process.env,
+  options: InspectHarnessAdapterOptions = {},
 ): Promise<ListedHarness> {
   const displayName = adapter.displayName ?? adapter.id;
   const installation = await adapter.detect(env);
@@ -30,11 +42,23 @@ export async function inspectHarnessAdapter(
       version: null,
       executable: null,
       strictIsolation: false,
+      platformVerification: null,
+      warning: null,
       notes: "Not installed or not found on PATH.",
     };
   }
 
   const caps = await adapter.capabilities(installation, env);
+  const platformVerification = resolvePlatformVerification(
+    adapter.id,
+    caps,
+    options.platform ?? process.platform,
+  );
+  const warning =
+    platformVerification?.status === "unverified"
+      ? (platformVerification.warning ?? null)
+      : null;
+
   return {
     id: adapter.id,
     displayName,
@@ -43,22 +67,27 @@ export async function inspectHarnessAdapter(
     version: installation.version,
     executable: installation.executable,
     strictIsolation: caps.strictIsolation,
+    platformVerification,
+    warning,
     notes: caps.notes ?? null,
   };
 }
 
-export async function listHarnesses(env: EnvMap = process.env): Promise<ListedHarness[]> {
+export async function listHarnesses(
+  env: EnvMap = process.env,
+  options: InspectHarnessAdapterOptions = {},
+): Promise<ListedHarness[]> {
   const adapters = listHarnessAdapters();
   const results: ListedHarness[] = [];
 
   for (const adapter of adapters) {
-    results.push(await inspectHarnessAdapter(adapter, env));
+    results.push(await inspectHarnessAdapter(adapter, env, options));
   }
 
   return results;
 }
 
-function formatHarnessList(harnesses: readonly ListedHarness[]): string {
+export function formatHarnessList(harnesses: readonly ListedHarness[]): string {
   if (harnesses.length === 0) {
     return "No supported harnesses registered.";
   }
@@ -71,9 +100,13 @@ function formatHarnessList(harnesses: readonly ListedHarness[]): string {
     .map((harness) => {
       const status = harness.installed ? "installed" : "missing";
       const version = harness.version ?? "-";
+      const unverifiedSuffix =
+        harness.platformVerification?.status === "unverified"
+          ? ` (unverified on ${formatPlatformDisplayName(harness.platformVerification.platform)})`
+          : "";
       const strict = harness.installed
         ? harness.strictIsolation
-          ? "strict:yes"
+          ? `strict:yes${unverifiedSuffix}`
           : "strict:no"
         : "strict:-";
       const parts = [
@@ -86,11 +119,14 @@ function formatHarnessList(harnesses: readonly ListedHarness[]): string {
       if (harness.executable !== null) {
         parts.push(harness.executable);
       }
-      const header = parts.join("  ");
-      if (harness.notes) {
-        return `${header}\n  ${harness.notes}`;
+      const lines = [parts.join("  ")];
+      if (harness.warning) {
+        lines.push(`  warning: ${harness.warning}`);
       }
-      return header;
+      if (harness.notes) {
+        lines.push(`  ${harness.notes}`);
+      }
+      return lines.join("\n");
     })
     .join("\n");
 }
