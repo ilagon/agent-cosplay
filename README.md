@@ -55,22 +55,25 @@ Cosplay fixes this with **Profiles**. A profile is a named set of instructions a
 - **Doctor.** `cosplay doctor` validates config, lockfile and registry consistency, the installed harnesses, Unmanaged Skills, and whether isolation is supported.
 - **Interactive launcher.** Running a bare `cosplay` in a terminal gives you a guided picker for project, profile and harness. `profile create` also lets you pick skills from a package picker.
 - **Scriptable.** Most read commands accept `--json`. Prompts only appear when the session is an interactive TTY.
-- **Single binary.** Builds to one standalone executable with `bun build --compile`.
+- **Dual distribution.** Install globally with `npm install -g` or `bun install -g` (bundled Node 20+ ESM CLI), or build a zero-dependency standalone executable (`cosplay` on macOS/Linux, `cosplay.exe` on Windows).
 
 ---
 
 ## How It Works
 
 ```
- ~/.cosplay/                        ~/.local/share/cosplay/
- ├── cosplay.yaml   (globals)       ├── registry/      immutable, digest-verified skills
- ├── AGENTS.md      (common)        ├── environments/  compiled, content-addressed envs
- ├── profiles/<name>/               ├── sessions/      per-launch runtime + manifest
- │   ├── profile.yaml               └── tmp/
- │   └── AGENTS.md
+ ~/.cosplay/                        Data dir (OS default):
+ (%USERPROFILE%\.cosplay on Win)    - macOS/Linux: ~/.local/share/cosplay ($XDG_DATA_HOME/cosplay)
+ ├── cosplay.yaml   (globals)       - Windows:     %LOCALAPPDATA%\cosplay
+ ├── AGENTS.md      (common)        ├── registry/      immutable, digest-verified skills
+ ├── profiles/<name>/               ├── environments/  compiled, content-addressed envs
+ │   ├── profile.yaml               ├── sessions/      per-launch runtime + manifest
+ │   └── AGENTS.md                  └── tmp/
  ├── projects.yaml  (aliases)
  └── skills.lock.yaml
 ```
+
+Human-authored configuration lives in `~/.cosplay` (`%USERPROFILE%\.cosplay` on Windows) so it is easy to sync across macOS, Linux, and Windows with dotfiles (excluding machine-local `projects.yaml`). Machine-local runtime state lives in `%LOCALAPPDATA%\cosplay` on Windows (falling back to `~/AppData/Local/cosplay`) and `$XDG_DATA_HOME/cosplay` (default `~/.local/share/cosplay`) on Linux and macOS. Set `COSPLAY_DATA_DIR` to override the data directory on any OS.
 
 When you run `cosplay run <target>`, Cosplay goes through these steps:
 
@@ -93,40 +96,126 @@ The full evidence, discovery matrices and known limits for each harness are in [
 
 ## Installation
 
+Cosplay supports **macOS**, **Linux** (including WSL running natively as Linux), and **Windows** (PowerShell, `cmd.exe`, and Git Bash) through two distribution modes:
+
+1. **Global package install (`npm install -g` or `bun install -g`)** running on **Node.js `>=20`** (no Bun required at runtime).
+2. **Standalone compiled executables** (`cosplay` on macOS/Linux, `cosplay.exe` on Windows) built with `bun build --compile`.
+
 ### Prerequisites
 
-- [Bun](https://bun.sh) `1.3+` (tested with `1.3.14`)
-- Git, for `cosplay skill install`
+- **Runtime (global npm install):** [Node.js](https://nodejs.org) `>=20`
+- **Building from source / standalone binaries / Bun global install:** [Bun](https://bun.sh) `1.3+`
+- **Git**, for `cosplay skill install`
 - At least one supported harness on your `PATH`: `claude` and/or `agy`, already logged in
 
-### Build from source
+### Option 1: Install globally with `npm` (Node.js 20+)
 
-There are no prebuilt binaries yet. Build it locally:
+> The package is currently `"private": true` while pre-release packaging is finalized, so pack a local tarball from a source checkout (building the self-contained `dist/cli.mjs` bundle via `prepack`) and install it globally:
+
+```bash
+git clone <this-repo> agent-cosplay
+cd agent-cosplay
+bun install
+npm pack
+npm install -g ./agent-cosplay-0.1.0.tgz
+cosplay --version
+```
+
+Once published, this becomes `npm install -g agent-cosplay`.
+
+### Option 2: Install globally with `bun`
+
+```bash
+git clone <this-repo> agent-cosplay
+cd agent-cosplay
+bun install
+bun run build:node
+bun install -g .
+cosplay --version
+```
+
+Once published, this becomes `bun install -g agent-cosplay`.
+
+### Option 3: Standalone compiled binary (`cosplay` / `cosplay.exe`)
+
+Build a zero-dependency executable for your current OS (`dist/cosplay` on macOS/Linux, `dist/cosplay.exe` on Windows):
 
 ```bash
 git clone <this-repo> agent-cosplay
 cd agent-cosplay
 bun install
 bun run build
-./dist/cosplay --version
 ```
 
-Put the binary on your `PATH`:
+Verify the compiled binary:
+
+- **macOS / Linux / Git Bash:** `./dist/cosplay --version`
+- **Windows (PowerShell):** `.\dist\cosplay.exe --version`
+- **Windows (`cmd.exe`):** `dist\cosplay.exe --version`
+
+To cross-compile for a specific target platform:
 
 ```bash
+bun run build:macos-arm64    # dist/cosplay-darwin-arm64
+bun run build:macos-x64      # dist/cosplay-darwin-x64
+bun run build:linux-x64      # dist/cosplay-linux-x64
+bun run build:linux-arm64    # dist/cosplay-linux-arm64
+bun run build:windows-x64    # dist/cosplay-windows-x64.exe
+bun run build:windows-arm64  # dist/cosplay-windows-arm64.exe
+```
+
+You can also run directly from source without building: `bun run dev -- <command>`.
+
+### Adding `cosplay` to `PATH`
+
+If you installed via `npm install -g` or `bun install -g`, make sure your global bin directory (`npm prefix -g` / `~/.bun/bin`) is on `PATH`. If you built a standalone binary, copy or link it into a user bin directory:
+
+#### macOS and Linux (`bash` / `zsh`, including WSL)
+
+```bash
+mkdir -p ~/.local/bin
 ln -sf "$(pwd)/dist/cosplay" ~/.local/bin/cosplay
 ```
 
-To build for a specific target platform:
+Ensure `~/.local/bin` is on `PATH` in `~/.zshrc` or `~/.bashrc`:
 
 ```bash
-bun run build:macos-arm64   # dist/cosplay-darwin-arm64  (runtime verified)
-bun run build:macos-x64     # dist/cosplay-darwin-x64
-bun run build:linux-x64     # dist/cosplay-linux-x64    (cross-compile verified; runtime unverified)
-bun run build:linux-arm64   # dist/cosplay-linux-arm64  (cross-compile verified; runtime unverified)
+export PATH="$HOME/.local/bin:$PATH"
 ```
 
-You can also run it without compiling: `bun run dev -- <command>`.
+#### Windows — PowerShell
+
+```powershell
+New-Item -ItemType Directory -Force "$env:USERPROFILE\.local\bin" | Out-Null
+Copy-Item ".\dist\cosplay.exe" "$env:USERPROFILE\.local\bin\cosplay.exe" -Force
+
+# Add %USERPROFILE%\.local\bin to your user PATH (open a new terminal afterward)
+$binDir = "$env:USERPROFILE\.local\bin"
+$userPath = [Environment]::GetEnvironmentVariable("Path", "User")
+if (-not ($userPath -split ";" | Where-Object { $_ -ieq $binDir })) {
+  [Environment]::SetEnvironmentVariable("Path", "$userPath;$binDir", "User")
+}
+```
+
+#### Windows — `cmd.exe`
+
+```cmd
+if not exist "%USERPROFILE%\.local\bin" mkdir "%USERPROFILE%\.local\bin"
+copy /Y dist\cosplay.exe "%USERPROFILE%\.local\bin\cosplay.exe"
+setx PATH "%PATH%;%USERPROFILE%\.local\bin"
+```
+
+> Open a new terminal window after updating user `PATH` so the change takes effect.
+
+#### Windows — Git Bash
+
+```bash
+mkdir -p "$USERPROFILE/.local/bin"
+cp ./dist/cosplay.exe "$USERPROFILE/.local/bin/cosplay.exe"
+echo 'export PATH="$USERPROFILE/.local/bin:$PATH"' >> ~/.bashrc
+```
+
+> **WSL note:** Inside WSL, install and run Cosplay as a native Linux CLI (via `npm install -g`, `bun install -g`, or `dist/cosplay`) alongside Linux harnesses rather than invoking `cosplay.exe` across the Windows/WSL boundary.
 
 ---
 
@@ -272,7 +361,7 @@ harnesses:                       # optional per-harness config fragments
     config: harnesses/claude.json
 ```
 
-Claude config fragments are validated. Keys that would weaken isolation or security are rejected.
+Claude config fragments are validated. Keys that would weaken isolation or security are rejected. Relative paths inside `profile.yaml` (`instructions` and `harnesses.<id>.config`) must use forward slashes (`/`) so Profiles remain portable across macOS, Linux, and Windows.
 
 ### `~/.cosplay/projects.yaml`
 
@@ -280,7 +369,7 @@ Claude config fragments are validated. Keys that would weaken isolation or secur
 schema_version: 1
 projects:
   my-app:
-    path: ~/dev/my-app
+    path: ~/dev/my-app   # native OS paths (e.g. C:\dev\my-app or ~\dev\my-app on Windows) are accepted
     default_profile: coding
     default_harness: claude
 ```
@@ -305,11 +394,12 @@ See [docs/harness-compatibility.md](docs/harness-compatibility.md) for the evide
 
 | Variable | Purpose |
 | --- | --- |
-| `COSPLAY_CONFIG_DIR` | Override the config directory (default `~/.cosplay`) |
-| `XDG_DATA_HOME` | Data root. The registry, environments and sessions live in `$XDG_DATA_HOME/cosplay` (default `~/.local/share/cosplay`) |
-| `COSPLAY_CLAUDE_BIN` | Path to the `claude` binary, if it isn't on `PATH` |
-| `COSPLAY_AGY_BIN` | Path to the `agy` binary, if it isn't on `PATH` |
-| `EDITOR` | Editor used by `cosplay profile edit` |
+| `COSPLAY_CONFIG_DIR` | Override the config directory (default `~/.cosplay`; `%USERPROFILE%\.cosplay` on Windows) |
+| `COSPLAY_DATA_DIR` | Override the data directory with highest precedence on every OS (takes precedence over `XDG_DATA_HOME` and OS defaults) |
+| `XDG_DATA_HOME` | Optional data root when set to an absolute path: `$XDG_DATA_HOME/cosplay`. Defaults to `~/.local/share/cosplay` on macOS/Linux and `%LOCALAPPDATA%\cosplay` (fallback `~/AppData/Local/cosplay`) on Windows |
+| `COSPLAY_CLAUDE_BIN` | Path to the `claude` binary (`.exe`, `.cmd`, `.bat`, or POSIX executable), if it isn't on `PATH` |
+| `COSPLAY_AGY_BIN` | Path to the `agy` binary (`.exe`, `.cmd`, `.bat`, or POSIX executable), if it isn't on `PATH` |
+| `EDITOR` / `VISUAL` | Editor used by `cosplay profile edit` (e.g., `code --wait` or `notepad` on Windows; `code --wait` or `vi` on macOS/Linux) |
 
 Cosplay exports these to every launched session: `COSPLAY_SESSION_ID`, `COSPLAY_PROFILE`, `COSPLAY_PROFILE_SNAPSHOT_HASH`, `COSPLAY_ENVIRONMENT_DIR`, `COSPLAY_ENVIRONMENT_CACHE_KEY`, `COSPLAY_INSTRUCTIONS_FILE`, `COSPLAY_SKILLS_DIR` and `COSPLAY_RUNTIME_DIR`.
 
@@ -329,12 +419,17 @@ Cosplay exports these to every launched session: `COSPLAY_SESSION_ID`, `COSPLAY_
 
 ## Development
 
+All package scripts are cross-shell and work identically in `bash`, `zsh`, PowerShell, and `cmd.exe`:
+
 ```bash
 bun install
 bun run typecheck
-bun test                    # unit + integration
-bun run smoke:native        # opt-in: exercises real claude/agy with isolated temp fixtures
-COSPLAY_NATIVE_SMOKE=1 bun test tests/smoke/compiled-claude-native.test.ts
+bun test                                                         # unit + integration (including compiled binary)
+bun run build                                                    # native standalone binary (dist/cosplay or dist/cosplay.exe)
+bun run build:node                                               # self-contained Node 20+ ESM bundle (dist/cli.mjs)
+bun run smoke:node                                               # npm pack + global install + E2E check under Node without Bun on PATH
+bun run smoke:native                                             # opt-in: exercises real claude/agy with isolated temp fixtures
+bun run smoke:native tests/smoke/compiled-claude-native.test.ts  # opt-in: single native smoke test file
 ```
 
 The native smoke tests never change your global config or your project repos.
@@ -344,10 +439,11 @@ Project layout:
 ```
 src/cli/          entry point, interactive launcher, prompts
 src/commands/     one file per CLI command
-src/config/       paths, schemas (zod), loading, atomic writes
+src/config/       paths, platform helpers, schemas (zod), loading, atomic writes
 src/skills/       registry: import, git install, digest, lockfile, enable, picker
-src/runtime/      resolve → compile → launch, sessions, inspect, doctor
+src/runtime/      resolve → compile → launch, process runner, sessions, inspect, doctor
 src/harnesses/    adapters: claude, agy, fake (tests)
+scripts/          cross-shell build, Node distribution smoke, and native smoke runners
 docs/             harness compatibility evidence, agent docs, ADRs
 ```
 
