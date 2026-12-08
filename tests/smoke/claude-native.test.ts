@@ -1,13 +1,14 @@
 import { describe, expect, test } from "bun:test";
 import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
 import { dirname, join } from "node:path";
 import { initCosplayConfig } from "../../src/commands/init.ts";
 import { createProfile } from "../../src/commands/profile.ts";
 import { loadCosplayConfig, loadProfile } from "../../src/config/load.ts";
 import { resolveCosplayPaths } from "../../src/config/paths.ts";
+import { isWindowsPlatform, pathsEqual, resolveHomeDir } from "../../src/config/platform.ts";
 import { ClaudeCodeAdapter } from "../../src/harnesses/claude.ts";
 import { compileEnvironment } from "../../src/runtime/compiler.ts";
+import { runCapturedProcess } from "../../src/runtime/process.ts";
 import { allocateSessionPaths, ensureSessionRuntimeDir } from "../../src/runtime/session.ts";
 import { enableSkill } from "../../src/skills/enable.ts";
 import { importLocalSkill } from "../../src/skills/import.ts";
@@ -42,16 +43,20 @@ function buildCleanNativeEnv(realHome: string): Record<string, string> {
     if (value === undefined) {
       continue;
     }
+    const upper = key.toUpperCase();
     if (
-      key === "CLAUDECODE" ||
-      key === "CLAUDE_PID" ||
-      key === "CLAUDE_TMPDIR" ||
-      key === "CLAUDE_EFFORT" ||
-      (key.startsWith("CLAUDE_CODE_") && key !== "CLAUDE_CODE_PLUGIN_DIRS")
+      upper === "CLAUDECODE" ||
+      upper === "CLAUDE_PID" ||
+      upper === "CLAUDE_TMPDIR" ||
+      upper === "CLAUDE_EFFORT" ||
+      (upper.startsWith("CLAUDE_CODE_") && upper !== "CLAUDE_CODE_PLUGIN_DIRS")
     ) {
       continue;
     }
     env[key] = value;
+  }
+  if (isWindowsPlatform()) {
+    env.USERPROFILE = realHome;
   }
   env.HOME = realHome;
   return env;
@@ -85,45 +90,41 @@ async function findTranscriptBySessionId(
 }
 
 async function runCmd(cmd: string[], cwd: string, env: Record<string, string>) {
-  const proc = Bun.spawn(cmd, {
-    cwd,
-    env,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
+  return runCapturedProcess(cmd[0]!, cmd.slice(1), { cwd, env });
 }
 
 describe("Claude Code native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)", () => {
   test.skipIf(!SMOKE_ENABLED)(
     "AC06/AC07/AC14: two concurrent profiles stay isolated against real claude without mutating project or global config",
     async () => {
-      const realHome = process.env.HOME && process.env.HOME.trim().length > 0 ? process.env.HOME : homedir();
-      // Fixture MUST live under $HOME because Claude Code skips project CLAUDE.md under /private/tmp/claude-*.
+      const realHome = resolveHomeDir(process.env);
+      // Fixture lives under real home (macOS Claude Code skips project CLAUDE.md under /private/tmp/claude-*).
       const fixtureRoot = await mkdtemp(join(realHome, ".cosplay-smoke-claude-"));
       const transcriptProjectDirsToClean = new Set<string>();
 
       try {
         const nativeEnv = buildCleanNativeEnv(realHome);
+        const claudeSkillsBefore = await readdir(join(realHome, ".claude", "skills")).catch(() => []);
+        const claudeSettingsBefore = await readFile(
+          join(realHome, ".claude", "settings.json"),
+          "utf8",
+        ).catch(() => null);
+
         const adapter = new ClaudeCodeAdapter();
         const installation = await adapter.detect(nativeEnv);
         expect(installation).not.toBeNull();
         const caps = await adapter.capabilities(installation!, nativeEnv);
         expect(caps.strictIsolation).toBe(true);
 
-        // Keep Cosplay config/data completely inside fixtureRoot while preserving real $HOME for claude OAuth.
+        // Keep Cosplay config/data completely inside fixtureRoot while preserving real home for claude OAuth.
         const cosplayPaths = resolveCosplayPaths(
           {
-            HOME: fixtureRoot,
-            XDG_DATA_HOME: join(fixtureRoot, "xdg-data"),
+            COSPLAY_CONFIG_DIR: join(fixtureRoot, "cosplay-config"),
+            COSPLAY_DATA_DIR: join(fixtureRoot, "cosplay-data"),
+            USERPROFILE: realHome,
+            HOME: realHome,
           },
-          fixtureRoot,
+          realHome,
         );
 
         await initCosplayConfig(cosplayPaths);
@@ -187,11 +188,21 @@ describe("Claude Code native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)", ()
         const bundledSkillNames = new Set([
           "batch",
           "claude-api",
+          "claude-approvals",
           "code-review",
+          "dataviz",
           "debug",
+          "design",
+          "design-sync",
+          "doctor",
+          "fewer-permission-prompts",
           "keybindings-help",
           "loop",
+          "plugin-authoring",
           "remember",
+          "run",
+          "run-skill-generator",
+          "schedule",
           "simplify",
           "update-config",
           "verify",
@@ -275,7 +286,7 @@ describe("Claude Code native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)", ()
           const transcriptPath = initEvent?.session_id
             ? await findTranscriptBySessionId(claudeProjectsDir, initEvent.session_id)
             : null;
-          if (transcriptPath && transcriptPath.includes("cosplay-smoke-claude-")) {
+          if (transcriptPath && transcriptPath.toLowerCase().includes("cosplay-smoke-claude-")) {
             transcriptProjectDirsToClean.add(dirname(transcriptPath));
           }
           const transcriptText = transcriptPath ? await readFile(transcriptPath, "utf8") : "";
@@ -291,8 +302,8 @@ describe("Claude Code native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)", ()
         expect(runA.initEvent).not.toBeNull();
         expect(runB.initEvent).not.toBeNull();
 
-        expect(runA.initEvent?.cwd).toBe(projectRealPath);
-        expect(runB.initEvent?.cwd).toBe(projectRealPath);
+        expect(pathsEqual(runA.initEvent?.cwd ?? "", projectRealPath)).toBe(true);
+        expect(pathsEqual(runB.initEvent?.cwd ?? "", projectRealPath)).toBe(true);
         expect(runA.initEvent?.memory_paths ?? []).toEqual([]);
         expect(runB.initEvent?.memory_paths ?? []).toEqual([]);
 
@@ -323,14 +334,22 @@ describe("Claude Code native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)", ()
         expect(runB.transcriptText).toContain(PROJECT_MARKER);
         expect(runB.transcriptText).not.toContain(PROFILE_A_MARKER);
 
-        // Clean project working tree (AC11)
+        // Clean project working tree (AC11) and zero global ~/.claude mutation
         const gitStatus = await runCmd(["git", "status", "--porcelain"], projectDir, nativeEnv);
         expect(gitStatus.exitCode).toBe(0);
         expect(gitStatus.stdout).toBe("");
+
+        const claudeSkillsAfter = await readdir(join(realHome, ".claude", "skills")).catch(() => []);
+        expect(claudeSkillsAfter).toEqual(claudeSkillsBefore);
+        const claudeSettingsAfter = await readFile(
+          join(realHome, ".claude", "settings.json"),
+          "utf8",
+        ).catch(() => null);
+        expect(claudeSettingsAfter).toBe(claudeSettingsBefore);
       } finally {
-        await rm(fixtureRoot, { recursive: true, force: true });
+        await rm(fixtureRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
         for (const dirToClean of transcriptProjectDirsToClean) {
-          await rm(dirToClean, { recursive: true, force: true });
+          await rm(dirToClean, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
         }
       }
     },

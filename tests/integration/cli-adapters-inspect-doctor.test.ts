@@ -171,7 +171,7 @@ describe("cross-ticket integration: claude + agy adapters with harness list, ins
       notes: string | null;
     }>;
 
-    const expectedVerified = process.platform === "darwin";
+    const expectedVerified = process.platform === "darwin" || process.platform === "win32";
     const osLabel = formatPlatformDisplayName();
 
     expect(installed.map((h) => h.id)).toEqual(["claude", "agy"]);
@@ -257,7 +257,9 @@ describe("cross-ticket integration: claude + agy adapters with harness list, ins
     expect(claudeJson.harness.isolationStatus).toBe("supported");
     expect(claudeJson.ambientSources.length).toBeGreaterThan(0);
     expect(claudeJson.nativeArgs).toEqual(["--model", "sonnet", "--api-key", "[REDACTED]"]);
-    if (process.platform !== "darwin") {
+    const expectedInspectVerified =
+      process.platform === "darwin" || process.platform === "win32";
+    if (!expectedInspectVerified) {
       expect(claudeJson.harness.platformVerification.status).toBe("unverified");
       expect(
         claudeJson.diagnostics.some(
@@ -267,6 +269,13 @@ describe("cross-ticket integration: claude + agy adapters with harness list, ins
             d.message.includes(`unverified on ${formatPlatformDisplayName()}`),
         ),
       ).toBe(true);
+    } else {
+      expect(claudeJson.harness.platformVerification.status).toBe("verified");
+      expect(
+        claudeJson.diagnostics.some(
+          (d: { code: string }) => d.code === "HARNESS_PLATFORM_UNVERIFIED",
+        ),
+      ).toBe(false);
     }
 
     // 2. Reserved flag diagnostic with -H claude
@@ -384,7 +393,9 @@ describe("cross-ticket integration: claude + agy adapters with harness list, ins
           s.status === "suppressed" && s.entries?.includes("ambient-suppressible"),
       ),
     ).toBe(true);
-    if (process.platform !== "darwin") {
+    const expectedDoctorVerified =
+      process.platform === "darwin" || process.platform === "win32";
+    if (!expectedDoctorVerified) {
       const osLabel = formatPlatformDisplayName();
       expect(claudeCheck.platformVerification.status).toBe("unverified");
       expect(agyCheck.platformVerification.status).toBe("unverified");
@@ -406,6 +417,14 @@ describe("cross-ticket integration: claude + agy adapters with harness list, ins
             d.message.includes(`unverified on ${osLabel}`),
         ),
       ).toBe(true);
+    } else {
+      expect(claudeCheck.platformVerification.status).toBe("verified");
+      expect(agyCheck.platformVerification.status).toBe("verified");
+      expect(
+        healthy.diagnostics.some(
+          (d: { code: string }) => d.code === "HARNESS_PLATFORM_UNVERIFIED",
+        ),
+      ).toBe(false);
     }
 
     // 2. Introduce a blocking ambient source for agy (~/.gemini/skills) -> nonzero exit code

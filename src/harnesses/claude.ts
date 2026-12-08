@@ -25,7 +25,7 @@ import {
   type LaunchSpec,
 } from "./adapter.ts";
 
-export const CLAUDE_VERIFIED_PLATFORMS: readonly NodeJS.Platform[] = ["darwin"];
+export const CLAUDE_VERIFIED_PLATFORMS: readonly NodeJS.Platform[] = ["darwin", "win32"];
 import type { EnvMap, SessionManifest } from "../types.ts";
 
 const RESERVED_LONG_FLAGS: ReadonlySet<string> = new Set([

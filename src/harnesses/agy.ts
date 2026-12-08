@@ -33,7 +33,7 @@ import {
   type LaunchSpec,
 } from "./adapter.ts";
 
-export const AGY_VERIFIED_PLATFORMS: readonly NodeJS.Platform[] = ["darwin"];
+export const AGY_VERIFIED_PLATFORMS: readonly NodeJS.Platform[] = ["darwin", "win32"];
 import { isPathStrictlyInside, scanSkillEntries } from "../skills/validate.ts";
 import type { EnvMap, SessionManifest } from "../types.ts";
 

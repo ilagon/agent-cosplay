@@ -10,15 +10,16 @@ import {
   redactText,
   redactValue,
 } from "../../src/diagnostics/redaction.ts";
-import type {
-  AmbientSource,
-  Capabilities,
-  Diagnostic,
-  DryRunValidationContext,
-  HarnessAdapter,
-  HarnessInstallation,
-  LaunchContext,
-  LaunchSpec,
+import {
+  resolvePlatformVerification,
+  type AmbientSource,
+  type Capabilities,
+  type Diagnostic,
+  type DryRunValidationContext,
+  type HarnessAdapter,
+  type HarnessInstallation,
+  type LaunchContext,
+  type LaunchSpec,
 } from "../../src/harnesses/adapter.ts";
 import {
   getHarnessAdapter,
@@ -984,7 +985,7 @@ describe("additional inspect & doctor edge cases", () => {
 });
 
 describe("per-OS empirical verification status and unverified-OS warnings", () => {
-  test("claude and agy adapters report macOS verified (Windows & Linux unverified) while fake is verified on all OSes", async () => {
+  test("claude and agy adapters report macOS and Windows verified (Linux unverified) while fake is verified on all OSes", async () => {
     const claude = new ClaudeCodeAdapter();
     const agy = new AntigravityAdapter();
     const fake = new FakeHarnessAdapter();
@@ -1005,18 +1006,33 @@ describe("per-OS empirical verification status and unverified-OS warnings", () =
       version: "0.1.0",
     });
 
+    const expectedCurrentVerified =
+      process.platform === "darwin" || process.platform === "win32";
+
     expect(claudeCaps.strictIsolation).toBe(true);
-    expect(claudeCaps.verifiedPlatforms).toEqual(["darwin"]);
+    expect(claudeCaps.verifiedPlatforms).toEqual(["darwin", "win32"]);
     expect(claudeCaps.platformVerification?.platform).toBe(process.platform);
     expect(claudeCaps.platformVerification?.status).toBe(
-      process.platform === "darwin" ? "verified" : "unverified",
+      expectedCurrentVerified ? "verified" : "unverified",
+    );
+    expect(resolvePlatformVerification("claude", claudeCaps, "darwin")?.status).toBe("verified");
+    expect(resolvePlatformVerification("claude", claudeCaps, "win32")?.status).toBe("verified");
+    expect(resolvePlatformVerification("claude", claudeCaps, "linux")?.status).toBe("unverified");
+    expect(resolvePlatformVerification("claude", claudeCaps, "linux")?.warning).toContain(
+      "unverified on Linux",
     );
 
     expect(agyCaps.strictIsolation).toBe(true);
-    expect(agyCaps.verifiedPlatforms).toEqual(["darwin"]);
+    expect(agyCaps.verifiedPlatforms).toEqual(["darwin", "win32"]);
     expect(agyCaps.platformVerification?.platform).toBe(process.platform);
     expect(agyCaps.platformVerification?.status).toBe(
-      process.platform === "darwin" ? "verified" : "unverified",
+      expectedCurrentVerified ? "verified" : "unverified",
+    );
+    expect(resolvePlatformVerification("agy", agyCaps, "darwin")?.status).toBe("verified");
+    expect(resolvePlatformVerification("agy", agyCaps, "win32")?.status).toBe("verified");
+    expect(resolvePlatformVerification("agy", agyCaps, "linux")?.status).toBe("unverified");
+    expect(resolvePlatformVerification("agy", agyCaps, "linux")?.warning).toContain(
+      "unverified on Linux",
     );
 
     expect(fakeCaps.strictIsolation).toBe(true);

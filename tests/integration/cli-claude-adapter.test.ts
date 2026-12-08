@@ -188,7 +188,7 @@ describe("cosplay harness list CLI", () => {
     expect(claude?.strictIsolation).toBe(true);
     expect(claude?.notes).toEqual(expect.any(String));
 
-    const expectedVerified = process.platform === "darwin";
+    const expectedVerified = process.platform === "darwin" || process.platform === "win32";
     expect(claude?.platformVerification?.status).toBe(expectedVerified ? "verified" : "unverified");
     if (expectedVerified) {
       expect(claude?.warning).toBeNull();
@@ -205,6 +205,8 @@ describe("cosplay harness list CLI", () => {
     expect(textResult.stdout).not.toContain("fake");
     if (!expectedVerified) {
       expect(textResult.stdout).toContain(`unverified on ${formatPlatformDisplayName()}`);
+    } else {
+      expect(textResult.stdout).not.toContain("unverified on");
     }
   });
 
