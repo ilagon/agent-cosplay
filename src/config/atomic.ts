@@ -1,5 +1,5 @@
 import { randomBytes } from "node:crypto";
-import { mkdir, rename, rm, stat, writeFile } from "node:fs/promises";
+import { chmod, mkdir, readdir, rename, rm, stat, writeFile } from "node:fs/promises";
 import { dirname, join } from "node:path";
 import { isWindowsPlatform } from "./platform.ts";
 
@@ -8,7 +8,7 @@ const TRANSIENT_WINDOWS_RENAME_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
 const DEFAULT_RENAME_MAX_ATTEMPTS = 5;
 const DEFAULT_RENAME_BASE_DELAY_MS = 15;
 
-export interface AtomicWriteOptions {
+export interface AtomicRetryOptions {
   readonly platform?: NodeJS.Platform;
   readonly maxAttempts?: number;
   readonly baseDelayMs?: number;
@@ -16,8 +16,30 @@ export interface AtomicWriteOptions {
   readonly sleepFn?: (ms: number) => Promise<void>;
 }
 
+export type AtomicWriteOptions = AtomicRetryOptions;
+export type PublishDirectoryAtomicallyOptions = AtomicRetryOptions;
+
+interface NormalizedRetryConfig {
+  readonly isWin: boolean;
+  readonly maxAttempts: number;
+  readonly baseDelayMs: number;
+  readonly doRename: (oldPath: string, newPath: string) => Promise<void>;
+  readonly doSleep: (ms: number) => Promise<void>;
+}
+
 function defaultSleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function normalizeRetryConfig(options?: AtomicRetryOptions): NormalizedRetryConfig {
+  const isWin = isWindowsPlatform(options?.platform ?? process.platform);
+  return {
+    isWin,
+    maxAttempts: isWin ? Math.max(1, options?.maxAttempts ?? DEFAULT_RENAME_MAX_ATTEMPTS) : 1,
+    baseDelayMs: Math.max(0, options?.baseDelayMs ?? DEFAULT_RENAME_BASE_DELAY_MS),
+    doRename: options?.renameFn ?? rename,
+    doSleep: options?.sleepFn ?? defaultSleep,
+  };
 }
 
 export async function atomicWriteFile(
@@ -28,29 +50,23 @@ export async function atomicWriteFile(
   const dir = dirname(filePath);
   await mkdir(dir, { recursive: true });
   const tmpPath = join(dir, `.${process.pid}.${randomBytes(6).toString("hex")}.tmp`);
-
-  const platform = options?.platform ?? process.platform;
-  const isWin = isWindowsPlatform(platform);
-  const maxAttempts = isWin ? Math.max(1, options?.maxAttempts ?? DEFAULT_RENAME_MAX_ATTEMPTS) : 1;
-  const baseDelayMs = Math.max(0, options?.baseDelayMs ?? DEFAULT_RENAME_BASE_DELAY_MS);
-  const doRename = options?.renameFn ?? rename;
-  const doSleep = options?.sleepFn ?? defaultSleep;
+  const retry = normalizeRetryConfig(options);
 
   try {
     await writeFile(tmpPath, content, "utf8");
-    for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+    for (let attempt = 1; attempt <= retry.maxAttempts; attempt += 1) {
       try {
-        await doRename(tmpPath, filePath);
+        await retry.doRename(tmpPath, filePath);
         return;
       } catch (err) {
         const code = (err as NodeJS.ErrnoException).code;
         if (
-          isWin &&
-          attempt < maxAttempts &&
+          retry.isWin &&
+          attempt < retry.maxAttempts &&
           code !== undefined &&
           TRANSIENT_WINDOWS_RENAME_CODES.has(code)
         ) {
-          await doSleep(baseDelayMs * attempt);
+          await retry.doSleep(retry.baseDelayMs * attempt);
           continue;
         }
         throw err;
@@ -62,34 +78,23 @@ export async function atomicWriteFile(
   }
 }
 
-export interface PublishDirectoryAtomicallyOptions {
-  readonly platform?: NodeJS.Platform;
-  readonly maxAttempts?: number;
-  readonly baseDelayMs?: number;
-  readonly renameFn?: (oldPath: string, newPath: string) => Promise<void>;
-  readonly sleepFn?: (ms: number) => Promise<void>;
-}
-
 async function ensureDirRecursive(
   dirPath: string,
-  isWin: boolean,
-  maxAttempts: number,
-  baseDelayMs: number,
-  doSleep: (ms: number) => Promise<void>,
+  retry: NormalizedRetryConfig,
 ): Promise<void> {
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+  for (let attempt = 1; attempt <= retry.maxAttempts; attempt += 1) {
     try {
       await mkdir(dirPath, { recursive: true });
       return;
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
-      if (isWin && code !== undefined && TRANSIENT_WINDOWS_RENAME_CODES.has(code)) {
+      if (retry.isWin && code !== undefined && TRANSIENT_WINDOWS_RENAME_CODES.has(code)) {
         const existing = await stat(dirPath).catch(() => null);
         if (existing?.isDirectory()) {
           return;
         }
-        if (attempt < maxAttempts) {
-          await doSleep(baseDelayMs * attempt);
+        if (attempt < retry.maxAttempts) {
+          await retry.doSleep(retry.baseDelayMs * attempt);
           continue;
         }
       }
@@ -100,13 +105,9 @@ async function ensureDirRecursive(
 
 export async function ensureDirectoryForPublish(
   dirPath: string,
-  options?: Pick<PublishDirectoryAtomicallyOptions, "platform" | "maxAttempts" | "baseDelayMs" | "sleepFn">,
+  options?: Pick<AtomicRetryOptions, "platform" | "maxAttempts" | "baseDelayMs" | "sleepFn">,
 ): Promise<void> {
-  const isWin = isWindowsPlatform(options?.platform ?? process.platform);
-  const maxAttempts = isWin ? Math.max(1, options?.maxAttempts ?? DEFAULT_RENAME_MAX_ATTEMPTS) : 1;
-  const baseDelayMs = Math.max(0, options?.baseDelayMs ?? DEFAULT_RENAME_BASE_DELAY_MS);
-  const doSleep = options?.sleepFn ?? defaultSleep;
-  await ensureDirRecursive(dirPath, isWin, maxAttempts, baseDelayMs, doSleep);
+  await ensureDirRecursive(dirPath, normalizeRetryConfig(options));
 }
 
 /**
@@ -122,18 +123,13 @@ export async function publishDirectoryAtomically(
   verifyExisting: () => Promise<void>,
   options?: PublishDirectoryAtomicallyOptions,
 ): Promise<"published" | "reused"> {
-  const platform = options?.platform ?? process.platform;
-  const isWin = isWindowsPlatform(platform);
-  const maxAttempts = isWin ? Math.max(1, options?.maxAttempts ?? DEFAULT_RENAME_MAX_ATTEMPTS) : 1;
-  const baseDelayMs = Math.max(0, options?.baseDelayMs ?? DEFAULT_RENAME_BASE_DELAY_MS);
-  const doRename = options?.renameFn ?? rename;
-  const doSleep = options?.sleepFn ?? defaultSleep;
+  const retry = normalizeRetryConfig(options);
 
-  await ensureDirRecursive(dirname(targetDir), isWin, maxAttempts, baseDelayMs, doSleep);
+  await ensureDirRecursive(dirname(targetDir), retry);
 
-  for (let attempt = 1; attempt <= maxAttempts; attempt += 1) {
+  for (let attempt = 1; attempt <= retry.maxAttempts; attempt += 1) {
     try {
-      await doRename(stageDir, targetDir);
+      await retry.doRename(stageDir, targetDir);
       return "published";
     } catch (err) {
       const code = (err as NodeJS.ErrnoException).code;
@@ -158,8 +154,8 @@ export async function publishDirectoryAtomically(
           return "reused";
         }
 
-        if (isWin && attempt < maxAttempts) {
-          await doSleep(baseDelayMs * attempt);
+        if (retry.isWin && attempt < retry.maxAttempts) {
+          await retry.doSleep(retry.baseDelayMs * attempt);
           continue;
         }
       }
@@ -169,4 +165,66 @@ export async function publishDirectoryAtomically(
   }
 
   throw new Error(`Failed to atomically publish directory to ${targetDir}`);
+}
+
+async function makeTreeWritable(rootDir: string): Promise<void> {
+  let entries;
+  try {
+    entries = await readdir(rootDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const fullPath = join(rootDir, entry.name);
+    if (entry.isDirectory()) {
+      await chmod(fullPath, 0o777).catch(() => {});
+      await makeTreeWritable(fullPath);
+    } else if (!entry.isSymbolicLink()) {
+      await chmod(fullPath, 0o666).catch(() => {});
+    }
+  }
+  await chmod(rootDir, 0o777).catch(() => {});
+}
+
+export interface RemoveDirectoryOptions {
+  readonly maxRetries?: number;
+  readonly retryDelay?: number;
+  readonly bestEffort?: boolean;
+  readonly platform?: NodeJS.Platform;
+}
+
+/**
+ * Recursively removes `targetDir` with retry, falling back on Windows `EPERM`/`EACCES`
+ * (e.g. read-only `.git` packfiles) by clearing read-only attributes across the tree
+ * before retrying `rm`.
+ */
+export async function removeDirectoryWithRetry(
+  targetDir: string,
+  options: RemoveDirectoryOptions = {},
+): Promise<void> {
+  const maxRetries = options.maxRetries ?? 5;
+  const retryDelay = options.retryDelay ?? 50;
+  const isWin = isWindowsPlatform(options.platform ?? process.platform);
+  const rmOptions = { recursive: true, force: true, maxRetries, retryDelay } as const;
+
+  try {
+    await rm(targetDir, rmOptions);
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (isWin && (code === "EPERM" || code === "EACCES")) {
+      await makeTreeWritable(targetDir);
+      try {
+        await rm(targetDir, rmOptions);
+        return;
+      } catch (retryErr) {
+        if (options.bestEffort) {
+          return;
+        }
+        throw retryErr;
+      }
+    }
+    if (!options.bestEffort) {
+      throw err;
+    }
+  }
 }

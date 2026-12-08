@@ -5,7 +5,12 @@ import {
   publishDirectoryAtomically,
   type PublishDirectoryAtomicallyOptions,
 } from "../config/atomic.ts";
-import { isWindowsPlatform } from "../config/platform.ts";
+import {
+  isUncPath,
+  isWindowsDrivePath,
+  isWindowsPlatform,
+  pathsEqual,
+} from "../config/platform.ts";
 import { computeSkillDirectoryDigest } from "./digest.ts";
 import {
   getSkillVisibleName,
@@ -43,11 +48,35 @@ export function resolveRegistryRevisionPath(
   return candidate;
 }
 
+function isLocalPathSource(source: string): boolean {
+  if (source.includes("://")) {
+    return false;
+  }
+  return (
+    source.startsWith("/") ||
+    source.startsWith("\\") ||
+    isWindowsDrivePath(source) ||
+    isUncPath(source)
+  );
+}
+
+export function skillSourcesEqual(
+  a: string,
+  b: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (isLocalPathSource(a) && isLocalPathSource(b)) {
+    return pathsEqual(a, b, platform);
+  }
+  return a === b;
+}
+
 export function checkDuplicateVisibleName(
   qualifiedId: string,
   visibleName: string,
   source: string,
   existingLock: SkillsLock,
+  platform: NodeJS.Platform = process.platform,
 ): void {
   const targetLower = visibleName.toLowerCase();
 
@@ -63,7 +92,7 @@ export function checkDuplicateVisibleName(
       );
     }
 
-    if (existingEntry.source !== source) {
+    if (!skillSourcesEqual(existingEntry.source, source, platform)) {
       throw new SkillValidationError(
         `Duplicate visible skill name "${visibleName}": "${existingId}" is already registered from a different source (${existingEntry.source})`,
       );

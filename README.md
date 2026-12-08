@@ -202,10 +202,11 @@ if (-not ($userPath -split ";" | Where-Object { $_ -ieq $binDir })) {
 ```cmd
 if not exist "%USERPROFILE%\.local\bin" mkdir "%USERPROFILE%\.local\bin"
 copy /Y dist\cosplay.exe "%USERPROFILE%\.local\bin\cosplay.exe"
-setx PATH "%PATH%;%USERPROFILE%\.local\bin"
+REM Current session only:
+set "PATH=%USERPROFILE%\.local\bin;%PATH%"
 ```
 
-> Open a new terminal window after updating user `PATH` so the change takes effect.
+> To persist `%USERPROFILE%\.local\bin` on your User `PATH` across sessions without truncating `PATH` (avoid `setx PATH "%PATH%;..."`), run the PowerShell snippet above or add `%USERPROFILE%\.local\bin` in Windows Settings (**Edit environment variables for your account**), then open a new terminal window.
 
 #### Windows — Git Bash
 

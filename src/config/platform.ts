@@ -3,6 +3,7 @@ import { posix, win32 } from "node:path";
 import type { EnvMap } from "../types.ts";
 
 const WINDOWS_DRIVE_PATH_PATTERN = /^[a-zA-Z]:/;
+const WINDOWS_ROOTED_DRIVE_PATH_PATTERN = /^[a-zA-Z]:[\\/]/;
 const WINDOWS_DRIVE_ROOT_PATTERN = /^[a-zA-Z]:[\\/]?$/;
 const UNC_PATH_PATTERN = /^(?:\\\\|\/\/)[^\\/]+[\\/][^\\/]+/;
 
@@ -64,6 +65,22 @@ export function isWindowsDriveRoot(value: string): boolean {
 
 export function isUncPath(value: string): boolean {
   return UNC_PATH_PATTERN.test(value);
+}
+
+/**
+ * Returns true when `value` is a rooted absolute path for `platform`.
+ * On Windows this requires an explicit drive-letter root (`C:\...` or `C:/...`)
+ * or UNC share (`\\server\share...`), rejecting POSIX/MSYS paths like `/c/Users/...`
+ * and drive-relative paths like `\foo` or `C:foo`.
+ */
+export function isPlatformAbsolutePath(
+  value: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (isWindowsPlatform(platform)) {
+    return WINDOWS_ROOTED_DRIVE_PATH_PATTERN.test(value) || isUncPath(value);
+  }
+  return posix.isAbsolute(value);
 }
 
 export function normalizePathForComparison(

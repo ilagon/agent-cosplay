@@ -1,7 +1,6 @@
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
 import {
-  buildPlatformVerification,
   type Capabilities,
   type Diagnostic,
   type HarnessAdapter,
@@ -35,7 +34,6 @@ export class FakeHarnessAdapter implements HarnessAdapter {
     return {
       strictIsolation: true,
       verifiedPlatforms,
-      platformVerification: buildPlatformVerification(this.id, verifiedPlatforms),
       notes: "Inert fake harness for testing and walking-skeleton verification",
     };
   }

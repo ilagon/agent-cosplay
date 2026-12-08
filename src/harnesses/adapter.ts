@@ -21,7 +21,6 @@ export interface Capabilities {
   readonly strictIsolation: boolean;
   readonly notes?: string;
   readonly verifiedPlatforms?: readonly NodeJS.Platform[];
-  readonly platformVerification?: PlatformVerification;
 }
 
 export function formatPlatformDisplayName(platform: NodeJS.Platform = process.platform): string {
@@ -77,18 +76,30 @@ export function resolvePlatformVerification(
     return buildPlatformVerification(harnessId, capabilities.verifiedPlatforms, platform);
   }
 
-  if (capabilities.platformVerification !== undefined) {
-    if (capabilities.platformVerification.platform === platform) {
-      return capabilities.platformVerification;
-    }
-    return buildPlatformVerification(
-      harnessId,
-      capabilities.platformVerification.verifiedPlatforms,
-      platform,
-    );
-  }
-
   return buildPlatformVerification(harnessId, [platform], platform);
+}
+
+export function formatPlatformUnverifiedSuffix(
+  platformVerification: PlatformVerification | null | undefined,
+): string {
+  return platformVerification?.status === "unverified"
+    ? ` (unverified on ${formatPlatformDisplayName(platformVerification.platform)})`
+    : "";
+}
+
+export function buildPlatformUnverifiedDiagnostic(
+  harnessId: string,
+  platformVerification: PlatformVerification,
+): Diagnostic {
+  const osLabel = formatPlatformDisplayName(platformVerification.platform);
+  return {
+    severity: "warning",
+    code: "HARNESS_PLATFORM_UNVERIFIED",
+    message:
+      platformVerification.warning ??
+      `Strict isolation for "${harnessId}" is unverified on ${osLabel}.`,
+    remediation: `Strict isolation checks remain active, but live "${harnessId}" behavior on ${osLabel} has not yet been empirically verified. See docs/harness-compatibility.md.`,
+  };
 }
 
 export interface Diagnostic {

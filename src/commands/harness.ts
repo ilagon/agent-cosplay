@@ -1,6 +1,6 @@
 import type { Command } from "commander";
 import {
-  formatPlatformDisplayName,
+  formatPlatformUnverifiedSuffix,
   resolvePlatformVerification,
   type HarnessAdapter,
   type PlatformVerification,
@@ -100,10 +100,7 @@ export function formatHarnessList(harnesses: readonly ListedHarness[]): string {
     .map((harness) => {
       const status = harness.installed ? "installed" : "missing";
       const version = harness.version ?? "-";
-      const unverifiedSuffix =
-        harness.platformVerification?.status === "unverified"
-          ? ` (unverified on ${formatPlatformDisplayName(harness.platformVerification.platform)})`
-          : "";
+      const unverifiedSuffix = formatPlatformUnverifiedSuffix(harness.platformVerification);
       const strict = harness.installed
         ? harness.strictIsolation
           ? `strict:yes${unverifiedSuffix}`

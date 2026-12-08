@@ -23,7 +23,11 @@ import { isWindowsPlatform } from "../config/platform.ts";
 import type { CosplayConfig } from "../config/schemas.ts";
 import { computeSkillDirectoryDigest } from "../skills/digest.ts";
 import type { ResolvedSkill, ResolvedSkillOrigin } from "../skills/resolve.ts";
-import { isPathStrictlyInside, type ScannedSkillEntry } from "../skills/validate.ts";
+import {
+  isPathStrictlyInside,
+  scanSkillEntries,
+  type ScannedSkillEntry,
+} from "../skills/validate.ts";
 
 const COMPILER_FORMAT_VERSION = 1;
 
@@ -235,7 +239,7 @@ export function isHardlinkedFileStat(
   return sameInode || destStat.nlink > 1;
 }
 
-async function copySkillEntriesWithoutHardlinks(
+export async function copySkillEntriesWithoutHardlinks(
   entries: readonly ScannedSkillEntry[],
   destSkillDir: string,
 ): Promise<void> {
@@ -263,11 +267,19 @@ async function copySkillEntriesWithoutHardlinks(
       const [srcStat, destStat] = await Promise.all([lstat(entry.absPath), lstat(destPath)]);
       if (isHardlinkedFileStat(srcStat, destStat)) {
         throw new Error(
-          `Materialized file "${destPath}" appears hardlinked to registry file "${entry.absPath}"; aborting`,
+          `Materialized file "${destPath}" appears hardlinked to source file "${entry.absPath}"; aborting`,
         );
       }
     }
   }
+}
+
+export async function copySkillDirectoryWithoutHardlinks(
+  sourceDir: string,
+  destDir: string,
+): Promise<void> {
+  const { entries } = await scanSkillEntries(sourceDir);
+  await copySkillEntriesWithoutHardlinks(entries, destDir);
 }
 
 async function verifyPublishedEnvironment(

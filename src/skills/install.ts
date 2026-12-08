@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, stat } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, realpath, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
+import { removeDirectoryWithRetry } from "../config/atomic.ts";
 import type { CosplayPaths } from "../config/paths.ts";
-import { isWindowsPlatform } from "../config/platform.ts";
 import { runCapturedProcess } from "../runtime/process.ts";
 import {
   getSkillPackageId,
@@ -435,39 +435,6 @@ function getSkillGitSymlinkPaths(
   return result;
 }
 
-async function makeTreeWritableForRemoval(rootDir: string): Promise<void> {
-  let entries;
-  try {
-    entries = await readdir(rootDir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    const fullPath = join(rootDir, entry.name);
-    if (entry.isDirectory()) {
-      await chmod(fullPath, 0o777).catch(() => {});
-      await makeTreeWritableForRemoval(fullPath);
-    } else if (!entry.isSymbolicLink()) {
-      await chmod(fullPath, 0o666).catch(() => {});
-    }
-  }
-  await chmod(rootDir, 0o777).catch(() => {});
-}
-
-async function removeWorkDirBestEffort(workDir: string): Promise<void> {
-  try {
-    await rm(workDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 40 });
-  } catch (err) {
-    const code = (err as NodeJS.ErrnoException).code;
-    if (isWindowsPlatform() && (code === "EPERM" || code === "EACCES")) {
-      await makeTreeWritableForRemoval(workDir);
-      await rm(workDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 40 }).catch(
-        () => {},
-      );
-    }
-  }
-}
-
 async function resolveGitRevision(
   repoDir: string,
   hooksDir: string,
@@ -866,6 +833,10 @@ export async function installGitSkill(
       skills: installedItems,
     };
   } finally {
-    await removeWorkDirBestEffort(workDir);
+    await removeDirectoryWithRetry(workDir, {
+      maxRetries: 3,
+      retryDelay: 40,
+      bestEffort: true,
+    });
   }
 }

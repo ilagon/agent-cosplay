@@ -1,6 +1,5 @@
 import type { Stats } from "node:fs";
 import {
-  chmod,
   copyFile,
   lstat,
   mkdir,
@@ -14,15 +13,13 @@ import { dirname, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import {
   getEnvValue,
-  isWindowsPlatform,
   normalizePathForComparison,
   pathsEqual,
   resolveHomeDir,
 } from "../config/platform.ts";
-import { isHardlinkedFileStat } from "../runtime/compiler.ts";
+import { copySkillDirectoryWithoutHardlinks } from "../runtime/compiler.ts";
 import { resolveExecutable, runCapturedProcess } from "../runtime/process.ts";
 import {
-  buildPlatformVerification,
   type AmbientSource,
   type Capabilities,
   type Diagnostic,
@@ -34,7 +31,7 @@ import {
 } from "./adapter.ts";
 
 export const AGY_VERIFIED_PLATFORMS: readonly NodeJS.Platform[] = ["darwin", "win32"];
-import { isPathStrictlyInside, scanSkillEntries } from "../skills/validate.ts";
+import { isPathStrictlyInside } from "../skills/validate.ts";
 import type { EnvMap, SessionManifest } from "../types.ts";
 
 const PROJECT_SKILL_SUBDIRS = [
@@ -852,37 +849,6 @@ async function performAmbientScan(
   return { sources, diagnostics };
 }
 
-async function copySkillDirectly(sourceDir: string, destDir: string): Promise<void> {
-  const { entries } = await scanSkillEntries(sourceDir);
-  const destRoot = resolve(destDir);
-  await mkdir(destRoot, { recursive: true });
-
-  for (const entry of entries) {
-    const destPath = resolve(destRoot, ...entry.relPath.split("/"));
-    if (!isPathStrictlyInside(destRoot, destPath)) {
-      throw new Error(
-        `Unsafe materialized destination path "${entry.relPath}" escaped agy skill directory ${destRoot}.`,
-      );
-    }
-
-    if (entry.kind === "dir") {
-      await mkdir(destPath, { recursive: true });
-    } else {
-      await mkdir(dirname(destPath), { recursive: true });
-      await copyFile(entry.absPath, destPath);
-      if (!isWindowsPlatform()) {
-        await chmod(destPath, entry.executable ? 0o755 : 0o644);
-      }
-      const [srcStat, dstStat] = await Promise.all([lstat(entry.absPath), lstat(destPath)]);
-      if (isHardlinkedFileStat(srcStat, dstStat)) {
-        throw new Error(
-          `Materialized agy skill file "${destPath}" appears hardlinked to "${entry.absPath}"; aborting.`,
-        );
-      }
-    }
-  }
-}
-
 async function computeExcludedSkillNames(
   context: LaunchContext,
   homeDir: string,
@@ -964,7 +930,6 @@ export class AntigravityAdapter implements HarnessAdapter {
     return {
       strictIsolation: true,
       verifiedPlatforms: AGY_VERIFIED_PLATFORMS,
-      platformVerification: buildPlatformVerification(this.id, AGY_VERIFIED_PLATFORMS),
       notes:
         "Conditional Go (fail-closed): isolates via --add-dir with .agents/{skills,plugins,rules}.json; blocks launch if ~/.gemini/skills, ~/.gemini/antigravity-cli/skills, or non-empty global AGENTS.md/GEMINI.md exist.",
     };
@@ -1042,7 +1007,7 @@ export class AntigravityAdapter implements HarnessAdapter {
           `Unsafe visible skill name "${skill.visibleName}" escaped agy skills directory.`,
         );
       }
-      await copySkillDirectly(skill.path, destSkillDir);
+      await copySkillDirectoryWithoutHardlinks(skill.path, destSkillDir);
     }
 
     const excludedSkills = await computeExcludedSkillNames(context, homeDir, this.ambientFs);

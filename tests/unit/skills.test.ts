@@ -8,6 +8,7 @@ import { computeSkillDirectoryDigest } from "../../src/skills/digest.ts";
 import { importLocalSkill, type LocalSkillPreImportInfo } from "../../src/skills/import.ts";
 import { listSkills } from "../../src/skills/list.ts";
 import { loadSkillsLock, saveSkillsLockAtomic } from "../../src/skills/lockfile.ts";
+import { checkDuplicateVisibleName } from "../../src/skills/publish.ts";
 import { inspectSkillDirectory, validateSkillFrontmatter } from "../../src/skills/validate.ts";
 
 const IS_WINDOWS = process.platform === "win32";
@@ -674,6 +675,88 @@ describe("importLocalSkill", () => {
     const registryNamespaces = await readdir(join(paths.registryDir, "local"));
     expect(registryNamespaces).toEqual(["shared-name"]);
     expect(await computeSkillDirectoryDigest(first.registryPath)).toBe(first.integrity);
+  });
+
+  test("treats local skill sources differing only by Windows drive/path casing as the same source", async () => {
+    const rev = "a".repeat(64);
+    const lockWithWindowsLocal = {
+      schema_version: 1 as const,
+      skills: {
+        "local/alpha": {
+          source: "C:\\Users\\Alice\\Skills\\Alpha",
+          revision: rev,
+          integrity: `sha256:${rev}`,
+        },
+        "acme/pkg/remote": {
+          source: "https://example.com/Acme/Pkg.git",
+          revision: rev,
+          integrity: `sha256:${rev}`,
+        },
+      },
+    };
+
+    // Windows: drive-letter, path casing, and slash style differences match for local paths
+    expect(() =>
+      checkDuplicateVisibleName(
+        "local/alpha",
+        "alpha",
+        "c:/users/alice/skills/alpha",
+        lockWithWindowsLocal,
+        "win32",
+      ),
+    ).not.toThrow();
+
+    // POSIX: case differences remain distinct
+    expect(() =>
+      checkDuplicateVisibleName(
+        "local/alpha",
+        "alpha",
+        "c:\\users\\alice\\skills\\alpha",
+        lockWithWindowsLocal,
+        "linux",
+      ),
+    ).toThrow(/different source/i);
+
+    // Non-local Git URL sources remain exact-match even on Windows
+    expect(() =>
+      checkDuplicateVisibleName(
+        "acme/pkg/remote",
+        "remote",
+        "https://example.com/acme/pkg.git",
+        lockWithWindowsLocal,
+        "win32",
+      ),
+    ).toThrow(/different source/i);
+
+    // End-to-end importLocalSkill re-import with differently cased lockfile source on Windows
+    const root = await makeTempDir();
+    const paths = resolveCosplayPaths({ XDG_DATA_HOME: join(root, "xdg") }, join(root, "home"));
+    const sourceDir = await createSampleSkill(root, "CaseSkill", { name: "case-skill" });
+
+    const first = await importLocalSkill(sourceDir, paths, { platform: "win32" });
+    expect(first.status).toBe("imported");
+
+    const toggledSource =
+      first.source === first.source.toLowerCase()
+        ? first.source.toUpperCase()
+        : first.source.toLowerCase();
+    expect(toggledSource).not.toBe(first.source);
+
+    await saveSkillsLockAtomic(paths.skillsLockFile, {
+      schema_version: 1,
+      skills: {
+        "local/case-skill": {
+          source: toggledSource,
+          revision: first.revision,
+          integrity: first.integrity,
+        },
+      },
+    });
+
+    const reimported = await importLocalSkill(sourceDir, paths, { platform: "win32" });
+    expect(reimported.status).toBe("unchanged");
+    expect(reimported.revision).toBe(first.revision);
+    expect(reimported.integrity).toBe(first.integrity);
   });
 
   test("rejects escaping symlink and unsafe namespace with zero writes outside or inside registry", async () => {

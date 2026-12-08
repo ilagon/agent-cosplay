@@ -641,4 +641,71 @@ describe("target resolution (explicit paths vs aliases vs ambiguity)", () => {
       }),
     ).rejects.toThrow(/broken/i);
   });
+
+  test("formats OS-appropriate remediation examples for unknown and ambiguous project targets", async () => {
+    const root = await makeTempDir();
+    const home = join(root, "home");
+    const localDir = join(root, "demo");
+    const otherDir = join(root, "other-demo");
+    await mkdir(home, { recursive: true });
+    await mkdir(localDir, { recursive: true });
+    await mkdir(otherDir, { recursive: true });
+    const paths = resolveCosplayPaths({}, home);
+
+    // Unknown alias — Windows vs POSIX examples
+    await expect(
+      resolveProjectTarget({
+        target: "missing",
+        callerCwd: root,
+        paths,
+        projectsConfig: { schema_version: 1, projects: {} },
+        platform: "win32",
+      }),
+    ).rejects.toThrow('".\\missing", "C:\\path\\to\\project"');
+
+    await expect(
+      resolveProjectTarget({
+        target: "missing",
+        callerCwd: root,
+        paths,
+        projectsConfig: { schema_version: 1, projects: {} },
+        platform: "linux",
+      }),
+    ).rejects.toThrow('"./missing", "/path/to/project"');
+
+    // Ambiguous unregistered local directory — Windows vs POSIX examples
+    await expect(
+      resolveProjectTarget({
+        target: "demo",
+        callerCwd: root,
+        paths,
+        projectsConfig: { schema_version: 1, projects: {} },
+        platform: "win32",
+      }),
+    ).rejects.toThrow('Use ".\\demo" to launch the local path explicitly, or register it with "cosplay project add .\\demo --name demo"');
+
+    await expect(
+      resolveProjectTarget({
+        target: "demo",
+        callerCwd: root,
+        paths,
+        projectsConfig: { schema_version: 1, projects: {} },
+        platform: "darwin",
+      }),
+    ).rejects.toThrow('Use "./demo" to launch the local path explicitly, or register it with "cosplay project add ./demo --name demo"');
+
+    // Ambiguous registered alias + local directory — Windows example
+    await expect(
+      resolveProjectTarget({
+        target: "demo",
+        callerCwd: root,
+        paths,
+        projectsConfig: {
+          schema_version: 1,
+          projects: { demo: { path: otherDir } },
+        },
+        platform: "win32",
+      }),
+    ).rejects.toThrow('Use ".\\demo" for the local path');
+  });
 });
