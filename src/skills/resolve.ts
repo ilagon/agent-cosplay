@@ -1,10 +1,7 @@
-import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { CosplayPaths } from "../config/paths.ts";
 import { shellQuoteForDisplay } from "../config/platform.ts";
 import { SkillRefSchema } from "../config/schemas.ts";
-import { computeDigestForScannedEntries } from "./digest.ts";
-import { resolveRegistryRevisionPath } from "./import.ts";
 import {
   getSkillPackageId,
   getSkillVisibleName,
@@ -12,12 +9,9 @@ import {
   type SkillLockEntry,
   type SkillsLock,
 } from "./lockfile.ts";
-import {
-  scanSkillEntries,
-  SkillValidationError,
-  validateSkillFrontmatter,
-  type ScannedSkillEntry,
-} from "./validate.ts";
+import type { ScannedSkillEntry } from "./validate.ts";
+import { checkRegistrySkill, type RegistrySkillProblem } from "./verify.ts";
+import { compareStrings } from "../util/compare.ts";
 
 export type SkillResolutionErrorCode =
   | "INVALID_SKILL_REF"
@@ -71,9 +65,6 @@ export interface ResolveProfileSkillsInput {
   readonly paths: CosplayPaths;
 }
 
-function compareStrings(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
 
 function looksLikeGitSource(source: string): boolean {
   return (
@@ -169,6 +160,67 @@ function resolveRefAgainstLock(
   );
 }
 
+function registryProblemToError(
+  qualifiedId: string,
+  entry: SkillLockEntry,
+  registryPath: string,
+  problem: RegistrySkillProblem,
+  hints: { readonly reinstallCmd: string; readonly removeHint: string },
+): SkillResolutionError {
+  const reinstall = `reinstall it with "${hints.reinstallCmd}".`;
+  switch (problem.kind) {
+    case "not-found":
+      return new SkillResolutionError(
+        "MISSING_REGISTRY_SKILL",
+        `Locked skill "${qualifiedId}" (revision ${entry.revision}) is missing from the registry at ${registryPath}.`,
+        `reinstall it with "${hints.reinstallCmd}" or ${hints.removeHint}.`,
+        qualifiedId,
+      );
+    case "inaccessible":
+      return new SkillResolutionError(
+        "MISSING_REGISTRY_SKILL",
+        `Locked skill "${qualifiedId}" at ${registryPath} is not accessible: ${problem.detail}.`,
+        reinstall,
+        qualifiedId,
+      );
+    case "not-directory":
+      return new SkillResolutionError(
+        "MISSING_REGISTRY_SKILL",
+        `Locked skill "${qualifiedId}" registry path is not a directory: ${registryPath}.`,
+        reinstall,
+        qualifiedId,
+      );
+    case "invalid-structure":
+      return new SkillResolutionError(
+        "INVALID_SKILL_ENTRY",
+        `Locked skill "${qualifiedId}" at ${registryPath} failed structure validation: ${problem.detail}.`,
+        reinstall,
+        qualifiedId,
+      );
+    case "missing-skill-md":
+      return new SkillResolutionError(
+        "INVALID_SKILL_ENTRY",
+        `Locked skill "${qualifiedId}" at ${registryPath} is missing required entry file SKILL.md.`,
+        reinstall,
+        qualifiedId,
+      );
+    case "invalid-frontmatter":
+      return new SkillResolutionError(
+        "INVALID_SKILL_ENTRY",
+        `Locked skill "${qualifiedId}" has invalid SKILL.md entry file: ${problem.detail}.`,
+        reinstall,
+        qualifiedId,
+      );
+    case "digest-mismatch":
+      return new SkillResolutionError(
+        "DIGEST_MISMATCH",
+        `Integrity digest mismatch for skill "${qualifiedId}" (revision ${entry.revision}) at ${registryPath}: expected ${entry.integrity}, got ${problem.actualDigest}.`,
+        `restore an untampered revision with "${hints.reinstallCmd}".`,
+        qualifiedId,
+      );
+  }
+}
+
 async function verifyLockedRegistrySkill(
   qualifiedId: string,
   entry: SkillLockEntry,
@@ -177,89 +229,17 @@ async function verifyLockedRegistrySkill(
   paths: CosplayPaths,
 ): Promise<ResolvedSkill> {
   const reinstallCmd = buildReinstallCommand(entry);
-  const registryPath = resolveRegistryRevisionPath(paths.registryDir, qualifiedId, entry.revision);
-
-  let dirStat;
-  try {
-    dirStat = await stat(registryPath);
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
-      const removeHint =
+  const check = await checkRegistrySkill(qualifiedId, entry, paths.registryDir);
+  if (!check.ok) {
+    throw registryProblemToError(qualifiedId, entry, check.registryPath, check.problem, {
+      reinstallCmd,
+      removeHint:
         origin === "global"
           ? `remove "${qualifiedId}" from ${paths.cosplayFile}`
-          : `remove it with "cosplay skill disable ${qualifiedId} -p ${profileName}"`;
-      throw new SkillResolutionError(
-        "MISSING_REGISTRY_SKILL",
-        `Locked skill "${qualifiedId}" (revision ${entry.revision}) is missing from the registry at ${registryPath}.`,
-        `reinstall it with "${reinstallCmd}" or ${removeHint}.`,
-        qualifiedId,
-      );
-    }
-    const detail = err instanceof Error ? err.message : String(err);
-    throw new SkillResolutionError(
-      "MISSING_REGISTRY_SKILL",
-      `Locked skill "${qualifiedId}" at ${registryPath} is not accessible: ${detail}.`,
-      `reinstall it with "${reinstallCmd}".`,
-      qualifiedId,
-    );
+          : `remove it with "cosplay skill disable ${qualifiedId} -p ${profileName}"`,
+    });
   }
-
-  if (!dirStat.isDirectory()) {
-    throw new SkillResolutionError(
-      "MISSING_REGISTRY_SKILL",
-      `Locked skill "${qualifiedId}" registry path is not a directory: ${registryPath}.`,
-      `reinstall it with "${reinstallCmd}".`,
-      qualifiedId,
-    );
-  }
-
-  let entries: readonly ScannedSkillEntry[];
-  try {
-    const scanned = await scanSkillEntries(registryPath);
-    entries = scanned.entries;
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    throw new SkillResolutionError(
-      "INVALID_SKILL_ENTRY",
-      `Locked skill "${qualifiedId}" at ${registryPath} failed structure validation: ${detail}.`,
-      `reinstall it with "${reinstallCmd}".`,
-      qualifiedId,
-    );
-  }
-
-  const skillMdEntry = entries.find((e) => e.relPath === "SKILL.md");
-  if (!skillMdEntry || skillMdEntry.kind !== "file") {
-    throw new SkillResolutionError(
-      "INVALID_SKILL_ENTRY",
-      `Locked skill "${qualifiedId}" at ${registryPath} is missing required entry file SKILL.md.`,
-      `reinstall it with "${reinstallCmd}".`,
-      qualifiedId,
-    );
-  }
-
-  let frontmatter;
-  try {
-    const skillMdContent = await readFile(skillMdEntry.absPath, "utf8");
-    frontmatter = validateSkillFrontmatter(skillMdContent, skillMdEntry.absPath);
-  } catch (err) {
-    const detail = err instanceof SkillValidationError || err instanceof Error ? err.message : String(err);
-    throw new SkillResolutionError(
-      "INVALID_SKILL_ENTRY",
-      `Locked skill "${qualifiedId}" has invalid SKILL.md entry file: ${detail}.`,
-      `reinstall it with "${reinstallCmd}".`,
-      qualifiedId,
-    );
-  }
-
-  const actualDigest = await computeDigestForScannedEntries(entries);
-  if (actualDigest !== entry.integrity) {
-    throw new SkillResolutionError(
-      "DIGEST_MISMATCH",
-      `Integrity digest mismatch for skill "${qualifiedId}" (revision ${entry.revision}) at ${registryPath}: expected ${entry.integrity}, got ${actualDigest}.`,
-      `restore an untampered revision with "${reinstallCmd}".`,
-      qualifiedId,
-    );
-  }
+  const { registryPath, entries, frontmatter } = check;
 
   return {
     id: qualifiedId,

@@ -9,7 +9,7 @@ import {
   isValidSkillSegment,
   loadSkillsLock,
   QualifiedSkillIdSchema,
-  saveSkillsLockAtomic,
+  updateSkillsLock,
   SkillNamespaceSchema,
   type SkillLockEntry,
 } from "./lockfile.ts";
@@ -23,6 +23,7 @@ import {
   type SkillDirectoryInspection,
   SkillValidationError,
 } from "./validate.ts";
+import { compareStrings } from "../util/compare.ts";
 
 export type GlobalImportWarningCode =
   | "SKILL_LOCK_MISSING"
@@ -83,9 +84,6 @@ export interface ImportGlobalSkillsResult {
 
 const SCP_LIKE_GIT_PATTERN = /^([a-zA-Z0-9._-]+)@([a-zA-Z0-9._-]+):([^\s]+)$/;
 
-function compareCodePoints(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === "object" && !Array.isArray(value);
@@ -331,7 +329,7 @@ async function discoverNativeSkillFolders(
     );
   }
 
-  const names = (await readdir(agentsSkillsDir)).sort(compareCodePoints);
+  const names = (await readdir(agentsSkillsDir)).sort(compareStrings);
   const folders: DiscoveredUnmanagedSkill[] = [];
   const warnings: GlobalImportWarning[] = [];
 
@@ -592,7 +590,7 @@ export async function importGlobalSkills(
     });
   }
 
-  prepared.sort((a, b) => compareCodePoints(a.qualifiedId, b.qualifiedId));
+  prepared.sort((a, b) => compareStrings(a.qualifiedId, b.qualifiedId));
 
   const pendingWrites = prepared.filter((item) => item.action !== "skip");
   if (options.onBeforeImport && pendingWrites.length > 0) {
@@ -621,23 +619,30 @@ export async function importGlobalSkills(
   }
 
   // Phase 3: update skills.lock.yaml atomically only if anything changed.
+  // Merge into the lockfile as it is now (under the lock) so concurrent commands never lose entries.
   if (pendingWrites.length > 0) {
-    if (options.onBeforeLockfileWrite) {
-      await options.onBeforeLockfileWrite();
-    }
+    await updateSkillsLock(paths.skillsLockFile, async (current) => {
+      for (const item of pendingWrites) {
+        checkDuplicateVisibleName(
+          item.qualifiedId,
+          item.visibleName,
+          item.inspection.sourceRealRoot,
+          current,
+        );
+      }
+      if (options.onBeforeLockfileWrite) {
+        await options.onBeforeLockfileWrite();
+      }
 
-    const nextSkills: Record<string, SkillLockEntry> = { ...existingLock.skills };
-    for (const item of pendingWrites) {
-      nextSkills[item.qualifiedId] = {
-        source: item.source,
-        revision: item.revision,
-        integrity: item.inspection.integrity,
-      };
-    }
-
-    await saveSkillsLockAtomic(paths.skillsLockFile, {
-      schema_version: 1,
-      skills: nextSkills,
+      const nextSkills: Record<string, SkillLockEntry> = { ...current.skills };
+      for (const item of pendingWrites) {
+        nextSkills[item.qualifiedId] = {
+          source: item.source,
+          revision: item.revision,
+          integrity: item.inspection.integrity,
+        };
+      }
+      return { schema_version: 1, skills: nextSkills };
     });
   }
 

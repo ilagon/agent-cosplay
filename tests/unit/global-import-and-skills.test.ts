@@ -666,13 +666,22 @@ describe("Cosplay global skills and post-import unmanaged skill behavior", () =>
     expect(inspectRes.skills.map((s) => ({ id: s.id, origin: s.origin }))).toEqual([
       { id: "local/grilling", origin: "global" },
     ]);
+    // With the profile known, inspect separates the excluded entry from the one that is
+    // shadowed by the selected skill of the same directory name.
     expect(inspectRes.ambientSources).toEqual(
       expect.arrayContaining([
         expect.objectContaining({
           category: "unmanaged-skills",
           path: agentsSkillsDir,
           status: "suppressed",
-          entries: ["grilling", "unselected-native"],
+          entries: ["unselected-native"],
+        }),
+        expect.objectContaining({
+          category: "unmanaged-skills",
+          path: agentsSkillsDir,
+          status: "suppressed",
+          entries: ["grilling"],
+          detail: expect.stringContaining("Shadowed"),
         }),
       ]),
     );

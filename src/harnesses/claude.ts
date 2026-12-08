@@ -1,29 +1,24 @@
-import {
-  lstat,
-  mkdir,
-  readdir,
-  readFile,
-  stat,
-} from "node:fs/promises";
+import { lstat, mkdir, readdir, readFile, stat } from "node:fs/promises";
 import { delimiter, join, resolve } from "node:path";
 import { atomicWriteFile } from "../config/atomic.ts";
 import { getEnvValue, resolveHomeDir } from "../config/platform.ts";
-import { copySkillDirectoryWithoutHardlinks } from "../runtime/compiler.ts";
 import { resolveExecutable, runCapturedProcess } from "../runtime/process.ts";
+import { materializeSkillDirectory } from "../skills/materialize.ts";
 import { isPathStrictlyInside } from "../skills/validate.ts";
-import {
-  type AmbientSource,
-  type Capabilities,
-  type Diagnostic,
-  type DryRunValidationContext,
-  type HarnessAdapter,
-  type HarnessInstallation,
-  type LaunchContext,
-  type LaunchSpec,
+import type {
+  AmbientSource,
+  Capabilities,
+  Diagnostic,
+  DryRunValidationContext,
+  HarnessAdapter,
+  HarnessInstallation,
+  LaunchContext,
+  LaunchSpec,
 } from "./adapter.ts";
+import type { EnvMap, SessionManifest } from "../types.ts";
+import { compareStrings } from "../util/compare.ts";
 
 export const CLAUDE_VERIFIED_PLATFORMS: readonly NodeJS.Platform[] = ["darwin", "win32"];
-import type { EnvMap, SessionManifest } from "../types.ts";
 
 const RESERVED_LONG_FLAGS: ReadonlySet<string> = new Set([
   "--setting-sources",
@@ -203,10 +198,6 @@ async function loadAndValidateProfileSettings(configPath: string): Promise<{
     settings: diagnostics.length === 0 ? record : null,
     diagnostics,
   };
-}
-
-function compareStrings(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
 }
 
 function resolveClaudeUserDir(env: EnvMap): string {
@@ -757,7 +748,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
             `Unsafe visible skill name "${skill.visibleName}" escaped plugin skills directory.`,
           );
         }
-        await copySkillDirectoryWithoutHardlinks(skill.path, destSkillDir);
+        await materializeSkillDirectory(skill.path, destSkillDir);
       }
     }
 

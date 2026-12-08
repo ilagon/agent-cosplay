@@ -9,10 +9,10 @@ import {
   isValidSkillSegment,
   loadSkillsLock,
   QualifiedSkillIdSchema,
-  saveSkillsLockAtomic,
   type SkillLockEntry,
   SkillNamespaceSchema,
   type SkillsLock,
+  updateSkillsLock,
 } from "./lockfile.ts";
 import {
   checkDuplicateVisibleName,
@@ -25,6 +25,7 @@ import {
   type SkillDirectoryInspection,
   SkillValidationError,
 } from "./validate.ts";
+import { compareStrings } from "../util/compare.ts";
 
 export interface ParsedGitSkillSource {
   readonly sourceUrl: string;
@@ -88,9 +89,6 @@ const FULL_COMMIT_SHA_PATTERN = /^[0-9a-f]{40}$/;
 const EXPECTED_URL_HINT =
   "Expected an explicit Git URL such as https://host/owner/repo.git, ssh://git@host/owner/repo.git, git@host:owner/repo.git, or file:///path/to/repo";
 
-function compareCodePoints(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
 
 function sanitizeFileSegment(raw: string): string {
   const cleaned = raw
@@ -570,7 +568,7 @@ async function discoverSkillsInRepo(
 
   async function walk(currentDir: string, relPrefix: string): Promise<void> {
     const names = await readdir(currentDir);
-    names.sort(compareCodePoints);
+    names.sort(compareStrings);
 
     if (names.includes("SKILL.md")) {
       candidates.push({
@@ -727,7 +725,7 @@ export async function installGitSkill(
       });
     }
 
-    prepared.sort((a, b) => compareCodePoints(a.qualifiedId, b.qualifiedId));
+    prepared.sort((a, b) => compareStrings(a.qualifiedId, b.qualifiedId));
 
     const preInstallItems: GitSkillPreInstallItem[] = prepared.map((item) => ({
       id: item.qualifiedId,
@@ -767,61 +765,64 @@ export async function installGitSkill(
       );
     }
 
-    // Phase 3: compute status and commit lockfile atomically if anything changed.
-    const nextSkills: Record<string, SkillLockEntry> = { ...existingLock.skills };
-    const installedItems: InstalledGitSkillItem[] = [];
-    let needsLockfileWrite = false;
+    // Phase 3: compute status against the lockfile as it is now (under the lock) and
+    // commit atomically if anything changed, so concurrent commands never lose entries.
+    let installedItems: InstalledGitSkillItem[] = [];
 
-    for (const item of prepared) {
-      const existingEntry = existingLock.skills[item.qualifiedId];
-      const isUnchanged =
-        existingEntry !== undefined &&
-        existingEntry.source === sourceUrl &&
-        existingEntry.subpath === item.subpath &&
-        existingEntry.revision === resolvedSha &&
-        existingEntry.integrity === item.inspection.integrity;
+    await updateSkillsLock(paths.skillsLockFile, async (current): Promise<SkillsLock | null> => {
+      const nextSkills: Record<string, SkillLockEntry> = { ...current.skills };
+      let needsLockfileWrite = false;
+      installedItems = [];
 
-      const status: InstalledGitSkillItem["status"] = isUnchanged
-        ? "unchanged"
-        : existingEntry !== undefined
-          ? "updated"
-          : "installed";
+      for (const item of prepared) {
+        checkDuplicateVisibleName(item.qualifiedId, item.visibleName, sourceUrl, current);
+        const existingEntry = current.skills[item.qualifiedId];
+        const isUnchanged =
+          existingEntry !== undefined &&
+          existingEntry.source === sourceUrl &&
+          existingEntry.subpath === item.subpath &&
+          existingEntry.revision === resolvedSha &&
+          existingEntry.integrity === item.inspection.integrity;
 
-      if (!isUnchanged) {
-        needsLockfileWrite = true;
-        nextSkills[item.qualifiedId] = {
+        const status: InstalledGitSkillItem["status"] = isUnchanged
+          ? "unchanged"
+          : existingEntry !== undefined
+            ? "updated"
+            : "installed";
+
+        if (!isUnchanged) {
+          needsLockfileWrite = true;
+          nextSkills[item.qualifiedId] = {
+            source: sourceUrl,
+            ...(item.subpath !== undefined ? { subpath: item.subpath } : {}),
+            revision: resolvedSha,
+            integrity: item.inspection.integrity,
+          };
+        }
+
+        installedItems.push({
+          status,
+          id: item.qualifiedId,
+          package: item.packageId,
+          name: item.visibleName,
+          description: item.inspection.frontmatter.description,
           source: sourceUrl,
           ...(item.subpath !== undefined ? { subpath: item.subpath } : {}),
           revision: resolvedSha,
           integrity: item.inspection.integrity,
-        };
+          registryPath: item.revisionDir,
+          executableScripts: item.inspection.executableScripts,
+        });
       }
 
-      installedItems.push({
-        status,
-        id: item.qualifiedId,
-        package: item.packageId,
-        name: item.visibleName,
-        description: item.inspection.frontmatter.description,
-        source: sourceUrl,
-        ...(item.subpath !== undefined ? { subpath: item.subpath } : {}),
-        revision: resolvedSha,
-        integrity: item.inspection.integrity,
-        registryPath: item.revisionDir,
-        executableScripts: item.inspection.executableScripts,
-      });
-    }
-
-    if (needsLockfileWrite) {
+      if (!needsLockfileWrite) {
+        return null;
+      }
       if (options.onBeforeLockfileWrite) {
         await options.onBeforeLockfileWrite();
       }
-      const nextLock: SkillsLock = {
-        schema_version: 1,
-        skills: nextSkills,
-      };
-      await saveSkillsLockAtomic(paths.skillsLockFile, nextLock);
-    }
+      return { schema_version: 1, skills: nextSkills };
+    });
 
     return {
       source: sourceUrl,

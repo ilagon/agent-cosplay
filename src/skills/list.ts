@@ -8,6 +8,7 @@ import {
   ProfileNameSchema,
 } from "../config/schemas.ts";
 import { getSkillPackageId, getSkillVisibleName, loadSkillsLock } from "./lockfile.ts";
+import { compareStrings } from "../util/compare.ts";
 
 export interface SkillListItem {
   readonly id: string;
@@ -29,9 +30,6 @@ export interface ListSkillsResult {
   readonly skills: readonly SkillListItem[];
 }
 
-function compareStrings(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
 
 async function loadAllProfileConfigs(paths: CosplayPaths): Promise<Map<string, ProfileConfig>> {
   const result = new Map<string, ProfileConfig>();

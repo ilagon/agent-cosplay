@@ -249,6 +249,13 @@ describe("compiled cosplay binary quickstart and concurrent sessions", () => {
     const doctorRes = await runSubprocess(bin, ["doctor", "--json"], { env: baseEnv });
     expect(doctorRes.exitCode, doctorRes.stderr).toBe(0);
 
+    // The test-only fake harness is not part of the compiled binary.
+    const fakeRes = await runSubprocess(bin, ["run", "app", "-p", "coding", "-H", "fake"], {
+      env: baseEnv,
+    });
+    expect(fakeRes.exitCode).toBe(1);
+    expect(fakeRes.stderr).toContain('Unknown harness "fake"');
+
     // 3. Two concurrent sessions with different profiles (run + as) and independent lifecycles
     const claudeSettingsBefore = await readFile(join(homeDir, ".claude", "settings.json"), "utf8");
     const recA = join(root, "rec-a.json");

@@ -5,6 +5,7 @@ import { parse as parseYaml } from "yaml";
 import { z } from "zod";
 import { isWindowsDrivePath, pathsEqual } from "../config/platform.ts";
 import { computeDigestForScannedEntries } from "./digest.ts";
+import { compareStrings } from "../util/compare.ts";
 
 export const SKILL_VISIBLE_NAME_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 
@@ -152,9 +153,6 @@ function staysWithinRootLexically(relPath: string, linkTarget: string): boolean 
   return depth > 0;
 }
 
-function compareCodePoints(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
 
 function validateEntrySegment(segment: string, entryPath: string): void {
   if (
@@ -359,7 +357,7 @@ export async function scanSkillEntries(
 
   async function walk(currentDir: string, relPrefix: string): Promise<void> {
     const names = await readdir(currentDir);
-    names.sort(compareCodePoints);
+    names.sort(compareStrings);
 
     for (const name of names) {
       const entryPath = join(currentDir, name);
@@ -417,7 +415,7 @@ export async function scanSkillEntries(
   }
 
   await walk(sourceRealRoot, "");
-  entries.sort((a, b) => compareCodePoints(a.relPath, b.relPath));
+  entries.sort((a, b) => compareStrings(a.relPath, b.relPath));
 
   return { sourceRealRoot, entries };
 }

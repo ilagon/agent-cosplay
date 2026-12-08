@@ -7,6 +7,7 @@ import { initCosplayConfig } from "../../src/commands/init.ts";
 import {
   createProfile,
   editProfile,
+  formatProfileList,
   listProfiles,
   parseEditorCommand,
   requiresInteractiveTty,
@@ -412,14 +413,19 @@ describe("listProfiles", () => {
     });
   });
 
-  test("fails with actionable error when a profile or cosplay.yaml has invalid YAML", async () => {
+  test("reports a broken profile inline without hiding the others, and fails on invalid cosplay.yaml", async () => {
     const homeDir = await makeTempHome();
     const paths = resolveCosplayPaths({}, homeDir);
     await initCosplayConfig(paths);
     const created = await createProfile({ name: "broken", paths });
+    await createProfile({ name: "healthy", paths });
     await writeFile(created.profileFile, "schema_version: [unterminated\n");
 
-    await expect(listProfiles(paths)).rejects.toThrow(created.profileFile);
+    const listed = await listProfiles(paths);
+    expect(listed.map((p) => p.name)).toEqual(["broken", "healthy"]);
+    expect(listed[0]?.error).toContain(created.profileFile);
+    expect(listed[1]?.error).toBeUndefined();
+    expect(formatProfileList(listed)).toContain("broken [invalid: ");
 
     await writeFile(created.profileFile, "schema_version: 1\nname: broken\n");
     await writeFile(paths.cosplayFile, "schema_version: 99\n");

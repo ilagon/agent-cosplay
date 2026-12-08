@@ -1,18 +1,28 @@
+import { existsSync } from "node:fs";
 import { dirname, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
-import {
-  type Capabilities,
-  type Diagnostic,
-  type HarnessAdapter,
-  type HarnessInstallation,
-  type LaunchContext,
-  type LaunchSpec,
+import type {
+  Capabilities,
+  Diagnostic,
+  HarnessAdapter,
+  HarnessInstallation,
+  LaunchContext,
+  LaunchSpec,
 } from "./adapter.ts";
-
-export const FAKE_VERIFIED_PLATFORMS: readonly NodeJS.Platform[] = ["darwin", "linux", "win32"];
 import type { EnvMap, SessionManifest } from "../types.ts";
 
+export const FAKE_VERIFIED_PLATFORMS: readonly NodeJS.Platform[] = ["darwin", "linux", "win32"];
+
 const FAKE_BIN_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "./fake-bin.ts");
+
+/**
+ * The fake harness re-runs the current executable on fake-bin.ts, which only exists when
+ * Cosplay runs from source (tests, `bun run dev`). A compiled binary does not embed it, so
+ * the fake harness is not offered there at all.
+ */
+export function isFakeHarnessAvailable(): boolean {
+  return existsSync(FAKE_BIN_PATH);
+}
 
 export class FakeHarnessAdapter implements HarnessAdapter {
   readonly id = "fake";

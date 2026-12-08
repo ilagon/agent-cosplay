@@ -17,22 +17,25 @@ import {
   pathsEqual,
   resolveHomeDir,
 } from "../config/platform.ts";
-import { copySkillDirectoryWithoutHardlinks } from "../runtime/compiler.ts";
 import { resolveExecutable, runCapturedProcess } from "../runtime/process.ts";
-import {
-  type AmbientSource,
-  type Capabilities,
-  type Diagnostic,
-  type DryRunValidationContext,
-  type HarnessAdapter,
-  type HarnessInstallation,
-  type LaunchContext,
-  type LaunchSpec,
+import { computeSkillDirectoryDigest } from "../skills/digest.ts";
+import { materializeSkillDirectory } from "../skills/materialize.ts";
+import { isPathStrictlyInside } from "../skills/validate.ts";
+import type {
+  AmbientSource,
+  Capabilities,
+  Diagnostic,
+  DryRunValidationContext,
+  HarnessAdapter,
+  HarnessInstallation,
+  LaunchContext,
+  LaunchSpec,
+  SelectedSkillRef,
 } from "./adapter.ts";
+import type { EnvMap, SessionManifest } from "../types.ts";
+import { compareStrings } from "../util/compare.ts";
 
 export const AGY_VERIFIED_PLATFORMS: readonly NodeJS.Platform[] = ["darwin", "win32"];
-import { isPathStrictlyInside } from "../skills/validate.ts";
-import type { EnvMap, SessionManifest } from "../types.ts";
 
 const PROJECT_SKILL_SUBDIRS = [
   join(".agents", "skills"),
@@ -170,10 +173,6 @@ interface DiscoveredSkillEntry {
   readonly skillMdPath: string;
 }
 
-function compareCodePoints(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
 async function resolveAgyExecutable(env: EnvMap): Promise<string | null> {
   const override = getEnvValue(env, "COSPLAY_AGY_BIN")?.trim();
   if (override && override.length > 0) {
@@ -272,7 +271,7 @@ async function scanSkillDirectories(
     return { entries: [] };
   }
 
-  names.sort(compareCodePoints);
+  names.sort(compareStrings);
   const discovered: DiscoveredSkillEntry[] = [];
 
   for (const name of names) {
@@ -356,7 +355,7 @@ async function scanPluginDirectories(
     return { entries: [] };
   }
 
-  names.sort(compareCodePoints);
+  names.sort(compareStrings);
   const plugins: string[] = [];
 
   for (const name of names) {
@@ -403,7 +402,7 @@ async function scanModularRules(
     return { entries: [] };
   }
 
-  names.sort(compareCodePoints);
+  names.sort(compareStrings);
   const rules: string[] = [];
 
   for (const name of names) {
@@ -575,7 +574,7 @@ async function scanUnmanagedConfigFile(
     if (parsed !== null && typeof parsed === "object" && !Array.isArray(parsed)) {
       const section = (parsed as Record<string, unknown>)[topLevelKey];
       if (section !== null && typeof section === "object" && !Array.isArray(section)) {
-        const names = Object.keys(section as Record<string, unknown>).sort(compareCodePoints);
+        const names = Object.keys(section as Record<string, unknown>).sort(compareStrings);
         if (names.length > 0) {
           return { present: true, entries: names };
         }
@@ -593,9 +592,158 @@ interface AmbientScanBundle {
   readonly diagnostics: readonly Diagnostic[];
 }
 
+/**
+ * How an Unmanaged Skill that shares a name with a selected skill is handled. Such a skill
+ * can never go in `.agents/skills.json` `exclude`, because excluding a name also hides the
+ * selected copy (see docs/harness-compatibility.md, "Same-Name Shadowing").
+ * - shadowed: exactly the selected skill's directory name; verified that the `--add-dir`
+ *   copy shadows it.
+ * - identical: directory name collides only case-insensitively or with the selected skill's
+ *   frontmatter name, but the content is byte-identical to the pinned digest; harmless.
+ * - unverified: such a collision with different content; agy may load it, so strict mode
+ *   fails closed.
+ */
+type UnmanagedCollisionKind = "shadowed" | "identical" | "unverified";
+
+interface UnmanagedCollision {
+  readonly entry: DiscoveredSkillEntry;
+  readonly path: string;
+  readonly selected: SelectedSkillRef;
+  readonly kind: UnmanagedCollisionKind;
+}
+
+/**
+ * Only the directory name matters: `exclude` is verified to hide a skill by its directory
+ * name, so an entry whose directory name does not collide is excluded even if its
+ * frontmatter name does. An entry whose directory name collides is left out of `exclude`.
+ */
+function findCollidingSelectedSkill(
+  entry: DiscoveredSkillEntry,
+  selectedSkills: readonly SelectedSkillRef[],
+): SelectedSkillRef | undefined {
+  const dirLower = entry.dirName.toLowerCase();
+  return selectedSkills.find(
+    (s) =>
+      dirLower === s.visibleName.toLowerCase() || dirLower === s.frontmatterName.toLowerCase(),
+  );
+}
+
+async function classifyUnmanagedCollisions(
+  rootDir: string,
+  entries: readonly DiscoveredSkillEntry[],
+  selectedSkills: readonly SelectedSkillRef[],
+): Promise<{
+  readonly free: readonly DiscoveredSkillEntry[];
+  readonly collisions: readonly UnmanagedCollision[];
+}> {
+  const free: DiscoveredSkillEntry[] = [];
+  const collisions: UnmanagedCollision[] = [];
+
+  for (const entry of entries) {
+    const selected = findCollidingSelectedSkill(entry, selectedSkills);
+    if (selected === undefined) {
+      free.push(entry);
+      continue;
+    }
+
+    const path = join(rootDir, entry.dirName);
+    if (entry.dirName === selected.visibleName) {
+      collisions.push({ entry, path, selected, kind: "shadowed" });
+      continue;
+    }
+
+    const digest = await computeSkillDirectoryDigest(path).catch(() => null);
+    collisions.push({
+      entry,
+      path,
+      selected,
+      kind: digest === selected.integrity ? "identical" : "unverified",
+    });
+  }
+
+  return { free, collisions };
+}
+
+function reportUnmanagedSkillDir(
+  category: string,
+  dirPath: string,
+  entries: readonly DiscoveredSkillEntry[],
+  classified: Awaited<ReturnType<typeof classifyUnmanagedCollisions>> | undefined,
+  sources: AmbientSource[],
+  diagnostics: Diagnostic[],
+): void {
+  if (classified === undefined) {
+    // No profile context (e.g. doctor): report what the exclude manifest will cover.
+    if (entries.length > 0) {
+      sources.push({
+        category,
+        path: dirPath,
+        status: "suppressed",
+        entries: entries.map((e) => e.dirName),
+        detail:
+          "Suppressed per-session via generated .agents/skills.json exclude (except selected profile/project skills).",
+      });
+    }
+    return;
+  }
+
+  if (classified.free.length > 0) {
+    sources.push({
+      category,
+      path: dirPath,
+      status: "suppressed",
+      entries: classified.free.map((e) => e.dirName),
+      detail: "Suppressed per-session via generated .agents/skills.json exclude (except project skills).",
+    });
+  }
+
+  const shadowed = classified.collisions.filter((c) => c.kind === "shadowed");
+  if (shadowed.length > 0) {
+    sources.push({
+      category,
+      path: dirPath,
+      status: "suppressed",
+      entries: shadowed.map((c) => c.entry.dirName),
+      detail:
+        "Shadowed by the selected skill with the same directory name in the --add-dir environment. Not listed in .agents/skills.json exclude, because excluding the name would also hide the selected copy.",
+    });
+  }
+
+  const identical = classified.collisions.filter((c) => c.kind === "identical");
+  if (identical.length > 0) {
+    sources.push({
+      category,
+      path: dirPath,
+      status: "allowed",
+      entries: identical.map((c) => c.entry.dirName),
+      detail:
+        "Shares a name with a selected skill and is byte-identical to its pinned digest, so loading it adds no unmanaged content.",
+    });
+  }
+
+  for (const collision of classified.collisions.filter((c) => c.kind === "unverified")) {
+    const remediation = `Rename or remove ${collision.path}, or disable "${collision.selected.id}" in this profile, before launching agy in strict mode.`;
+    sources.push({
+      category,
+      path: collision.path,
+      status: "blocking",
+      entries: [collision.entry.dirName],
+      detail: `Directory name collides with selected skill "${collision.selected.id}" (directory "${collision.selected.visibleName}") without matching it exactly, and the content differs; it cannot be excluded without hiding the selected skill, and shadowing is unverified.`,
+      remediation,
+    });
+    diagnostics.push({
+      severity: "error",
+      code: "AGY_UNMANAGED_SKILL_COLLISION",
+      message: `Strict mode blocked: unmanaged skill ${collision.path} has a directory name that collides with selected skill "${collision.selected.id}" without matching it exactly, and its content differs, so Cosplay can neither exclude it nor verify that agy shadows it.`,
+      remediation,
+    });
+  }
+}
+
 async function performAmbientScan(
   env: EnvMap,
   projectRealPath?: string,
+  selectedSkills?: readonly SelectedSkillRef[],
   fsApi: AgyAmbientFs = DEFAULT_AMBIENT_FS,
 ): Promise<AmbientScanBundle> {
   const homeDir = resolveHomeDir(env);
@@ -720,32 +868,27 @@ async function performAmbientScan(
     });
   };
 
-  const agentsSkillsDir = join(homeDir, ".agents", "skills");
-  const agentsSkills = await scanSkillDirectories(agentsSkillsDir, { failOnReadError: true, fs: fsApi });
-  if (agentsSkills.readError !== undefined) {
-    recordUnreadableSuppressible("unmanaged-skills", agentsSkillsDir, agentsSkills.readError);
-  } else if (agentsSkills.entries.length > 0) {
-    sources.push({
-      category: "unmanaged-skills",
-      path: agentsSkillsDir,
-      status: "suppressed",
-      entries: agentsSkills.entries.map((e) => e.dirName),
-      detail: "Suppressed per-session via generated .agents/skills.json exclude (except selected profile/project skills).",
-    });
-  }
-
-  const configSkillsDir = join(homeDir, ".gemini", "config", "skills");
-  const configSkills = await scanSkillDirectories(configSkillsDir, { failOnReadError: true, fs: fsApi });
-  if (configSkills.readError !== undefined) {
-    recordUnreadableSuppressible("unmanaged-skills", configSkillsDir, configSkills.readError);
-  } else if (configSkills.entries.length > 0) {
-    sources.push({
-      category: "unmanaged-skills",
-      path: configSkillsDir,
-      status: "suppressed",
-      entries: configSkills.entries.map((e) => e.dirName),
-      detail: "Suppressed per-session via generated .agents/skills.json exclude (except selected profile/project skills).",
-    });
+  for (const skillsDir of [
+    join(homeDir, ".agents", "skills"),
+    join(homeDir, ".gemini", "config", "skills"),
+  ]) {
+    const scanned = await scanSkillDirectories(skillsDir, { failOnReadError: true, fs: fsApi });
+    if (scanned.readError !== undefined) {
+      recordUnreadableSuppressible("unmanaged-skills", skillsDir, scanned.readError);
+      continue;
+    }
+    const classified =
+      selectedSkills !== undefined
+        ? await classifyUnmanagedCollisions(skillsDir, scanned.entries, selectedSkills)
+        : undefined;
+    reportUnmanagedSkillDir(
+      "unmanaged-skills",
+      skillsDir,
+      scanned.entries,
+      classified,
+      sources,
+      diagnostics,
+    );
   }
 
   const pluginsDir = join(homeDir, ".gemini", "config", "plugins");
@@ -894,7 +1037,7 @@ async function computeExcludedSkillNames(
 
   return Array.from(unmanagedCandidates)
     .filter((name) => !protectedLower.has(name.toLowerCase()))
-    .sort(compareCodePoints);
+    .sort(compareStrings);
 }
 
 export class AntigravityAdapter implements HarnessAdapter {
@@ -935,8 +1078,17 @@ export class AntigravityAdapter implements HarnessAdapter {
     };
   }
 
-  async inspectAmbient(env: EnvMap, projectRealPath?: string): Promise<AmbientSource[]> {
-    const { sources } = await performAmbientScan(env, projectRealPath, this.ambientFs);
+  async inspectAmbient(
+    env: EnvMap,
+    projectRealPath?: string,
+    selectedSkills?: readonly SelectedSkillRef[],
+  ): Promise<AmbientSource[]> {
+    const { sources } = await performAmbientScan(
+      env,
+      projectRealPath,
+      selectedSkills,
+      this.ambientFs,
+    );
     return [...sources];
   }
 
@@ -955,6 +1107,7 @@ export class AntigravityAdapter implements HarnessAdapter {
     const ambient = await performAmbientScan(
       context.env,
       context.projectRealPath,
+      context.selectedSkills,
       this.ambientFs,
     );
     diagnostics.push(...ambient.diagnostics);
@@ -978,15 +1131,25 @@ export class AntigravityAdapter implements HarnessAdapter {
       profile: context.profile,
       projectRealPath: context.projectRealPath,
       selectedSkillNames: context.skills.map((s) => s.visibleName),
+      selectedSkills: context.skills.map((s) => ({
+        id: s.id,
+        visibleName: s.visibleName,
+        frontmatterName: s.frontmatterName,
+        integrity: s.integrity,
+      })),
       nativeArgs: context.nativeArgs,
       env: context.env,
     });
   }
 
   async prepare(context: LaunchContext): Promise<LaunchSpec> {
-    const reservedErrors = validateReservedFlags(context.nativeArgs);
-    if (reservedErrors.length > 0) {
-      throw new Error(reservedErrors.map((d) => d.message).join("\n"));
+    // Defense-in-depth: fail closed even if a caller invoked prepare() without validate().
+    const errors = (await this.validate(context)).filter((d) => d.severity === "error");
+    if (errors.length > 0) {
+      const details = errors
+        .map((d) => (d.remediation ? `${d.message} (${d.remediation})` : d.message))
+        .join("\n");
+      throw new Error(`Antigravity adapter refused strict launch:\n${details}`);
     }
 
     const homeDir = resolveHomeDir(context.env);
@@ -1007,7 +1170,8 @@ export class AntigravityAdapter implements HarnessAdapter {
           `Unsafe visible skill name "${skill.visibleName}" escaped agy skills directory.`,
         );
       }
-      await copySkillDirectoryWithoutHardlinks(skill.path, destSkillDir);
+      // agy skips symlinks inside .agents/skills/, and materializeSkillDirectory dereferences validated in-tree symlinks.
+      await materializeSkillDirectory(skill.path, destSkillDir);
     }
 
     const excludedSkills = await computeExcludedSkillNames(context, homeDir, this.ambientFs);

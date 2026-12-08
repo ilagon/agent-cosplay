@@ -22,6 +22,7 @@ import { enableSkill } from "../skills/enable.ts";
 import { loadSkillsLock } from "../skills/lockfile.ts";
 import { groupSkillsByPackage, pickSkillsForProfile } from "../skills/picker.ts";
 import type { EnvMap } from "../types.ts";
+import { compareStrings } from "../util/compare.ts";
 
 export interface ProfileListItem {
   readonly name: string;
@@ -31,6 +32,8 @@ export interface ProfileListItem {
   readonly skills: readonly string[];
   readonly profile_file: string;
   readonly is_default: boolean;
+  /** Set when this profile could not be loaded; the other fields are then best-effort. */
+  readonly error?: string;
 }
 
 export interface CreateProfileOptions {
@@ -260,11 +263,24 @@ export async function listProfiles(
     }
   }
 
-  profileNames.sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  profileNames.sort(compareStrings);
 
   const items: ProfileListItem[] = [];
   for (const name of profileNames) {
-    const loaded = await loadProfile(name, paths);
+    let loaded;
+    try {
+      loaded = await loadProfile(name, paths);
+    } catch (err) {
+      // One broken profile must not hide the others (or break the interactive launcher).
+      items.push({
+        name,
+        skills: [],
+        profile_file: join(paths.profilesDir, name, "profile.yaml"),
+        is_default: name === defaultProfile,
+        error: err instanceof Error ? err.message : String(err),
+      });
+      continue;
+    }
     items.push({
       name: loaded.name,
       ...(loaded.description !== undefined ? { description: loaded.description } : {}),
@@ -288,6 +304,9 @@ export function formatProfileList(profiles: readonly ProfileListItem[]): string 
 
   const lines = profiles.map((p) => {
     const header = p.is_default ? `${p.name} (default)` : p.name;
+    if (p.error !== undefined) {
+      return `${header} [invalid: ${p.error}]`;
+    }
     const meta: string[] = [];
     if (p.default_harness) {
       meta.push(`harness: ${p.default_harness}`);
@@ -545,6 +564,11 @@ export function registerProfileCommand(program: Command): void {
         process.stdout.write(`${JSON.stringify(profiles, null, 2)}\n`);
       } else {
         process.stdout.write(formatProfileList(profiles));
+      }
+      // The list still prints, but the failure is reported on stderr and in the exit code.
+      for (const broken of profiles.filter((p) => p.error !== undefined)) {
+        process.stderr.write(`Error: Invalid profile "${broken.name}": ${broken.error}\n`);
+        process.exitCode = 1;
       }
     });
 

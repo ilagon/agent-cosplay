@@ -4,9 +4,9 @@ import {
   getSkillPackageId,
   loadSkillsLock,
   QualifiedSkillIdSchema,
-  saveSkillsLockAtomic,
   SkillNamespaceSchema,
   type SkillsLock,
+  updateSkillsLock,
 } from "./lockfile.ts";
 import {
   checkDuplicateVisibleName,
@@ -147,27 +147,30 @@ export async function importLocalSkill(
     };
   }
 
-  // Phase 3: update skills.lock.yaml atomically.
-  if (options.onBeforeLockfileWrite) {
-    await options.onBeforeLockfileWrite();
-  }
-
-  const nextLock: SkillsLock = {
-    schema_version: 1,
-    skills: {
-      ...existingLock.skills,
-      [qualifiedId]: {
-        source: inspection.sourceRealRoot,
-        revision: inspection.revision,
-        integrity: inspection.integrity,
+  // Phase 3: update skills.lock.yaml atomically, merging into the lockfile as it is now
+  // so a concurrent import/install is never overwritten.
+  let wasRegistered = existingEntry !== undefined;
+  await updateSkillsLock(paths.skillsLockFile, async (current): Promise<SkillsLock> => {
+    checkDuplicateVisibleName(qualifiedId, visibleName, inspection.sourceRealRoot, current);
+    wasRegistered = Object.hasOwn(current.skills, qualifiedId);
+    if (options.onBeforeLockfileWrite) {
+      await options.onBeforeLockfileWrite();
+    }
+    return {
+      schema_version: 1,
+      skills: {
+        ...current.skills,
+        [qualifiedId]: {
+          source: inspection.sourceRealRoot,
+          revision: inspection.revision,
+          integrity: inspection.integrity,
+        },
       },
-    },
-  };
-
-  await saveSkillsLockAtomic(paths.skillsLockFile, nextLock);
+    };
+  });
 
   return {
-    status: existingEntry ? "updated" : "imported",
+    status: wasRegistered ? "updated" : "imported",
     id: qualifiedId,
     package: preImportInfo.package,
     name: visibleName,

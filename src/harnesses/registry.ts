@@ -1,12 +1,15 @@
 import type { HarnessAdapter } from "./adapter.ts";
 import { AntigravityAdapter } from "./agy.ts";
 import { ClaudeCodeAdapter } from "./claude.ts";
-import { FakeHarnessAdapter } from "./fake.ts";
+import { FakeHarnessAdapter, isFakeHarnessAvailable } from "./fake.ts";
 
 const ADAPTERS: ReadonlyMap<string, () => HarnessAdapter> = new Map<string, () => HarnessAdapter>([
   ["claude", () => new ClaudeCodeAdapter()],
   ["agy", () => new AntigravityAdapter()],
-  ["fake", () => new FakeHarnessAdapter()],
+  // Test-only harness: registered only when running from source (absent from compiled binaries).
+  ...(isFakeHarnessAvailable()
+    ? [["fake", () => new FakeHarnessAdapter()] as const]
+    : []),
 ]);
 
 export function isSupportedHarnessId(

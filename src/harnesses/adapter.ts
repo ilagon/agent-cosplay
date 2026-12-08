@@ -120,11 +120,20 @@ export interface AmbientSource {
   readonly remediation?: string;
 }
 
+/** A skill the session will load, as ambient scans need it to detect same-name collisions. */
+export interface SelectedSkillRef {
+  readonly id: string;
+  readonly visibleName: string;
+  readonly frontmatterName: string;
+  readonly integrity: string;
+}
+
 export interface DryRunValidationContext {
   readonly installation: HarnessInstallation | null;
   readonly profile: LoadedProfile;
   readonly projectRealPath: string;
   readonly selectedSkillNames: readonly string[];
+  readonly selectedSkills?: readonly SelectedSkillRef[];
   readonly nativeArgs: readonly string[];
   readonly env: EnvMap;
 }
@@ -158,7 +167,11 @@ export interface HarnessAdapter {
   capabilities(installation: HarnessInstallation, env?: EnvMap): Promise<Capabilities>;
   validate(context: LaunchContext): Promise<Diagnostic[]>;
   validateDryRun?(context: DryRunValidationContext): Promise<Diagnostic[]>;
-  inspectAmbient?(env: EnvMap, projectRealPath?: string): Promise<AmbientSource[]>;
+  inspectAmbient?(
+    env: EnvMap,
+    projectRealPath?: string,
+    selectedSkills?: readonly SelectedSkillRef[],
+  ): Promise<AmbientSource[]>;
   prepare(context: LaunchContext): Promise<LaunchSpec>;
   cleanup(session: SessionManifest): Promise<void>;
 }

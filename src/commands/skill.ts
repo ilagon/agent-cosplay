@@ -10,6 +10,7 @@ import { importLocalSkill, type LocalSkillPreImportInfo } from "../skills/import
 import { importGlobalSkills, type ImportGlobalSkillsResult } from "../skills/import-global.ts";
 import { listSkills, type SkillListItem } from "../skills/list.ts";
 import { registerSkillInstallCommand } from "./skill-install.ts";
+import { compareStrings } from "../util/compare.ts";
 
 function formatPreImportNotice(info: LocalSkillPreImportInfo): string {
   const lines = [
@@ -129,7 +130,7 @@ function formatSkillListHuman(
   }
 
   const lines: string[] = [];
-  const packages = Array.from(byPackage.keys()).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const packages = Array.from(byPackage.keys()).sort(compareStrings);
   for (const pkg of packages) {
     lines.push(pkg);
     for (const item of byPackage.get(pkg) ?? []) {

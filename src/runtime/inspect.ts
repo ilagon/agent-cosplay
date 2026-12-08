@@ -1,7 +1,6 @@
-import { createHash } from "node:crypto";
 import { readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
-import { ConfigError, loadCosplayConfig, loadProfile, type LoadedProfile } from "../config/load.ts";
+import { ConfigError, type LoadedProfile } from "../config/load.ts";
 import { resolveCosplayPaths, type CosplayPaths } from "../config/paths.ts";
 import {
   buildRedactedEnvSummary,
@@ -18,9 +17,9 @@ import {
   type HarnessAdapter,
   type HarnessInstallation,
   type PlatformVerification,
+  type SelectedSkillRef,
 } from "../harnesses/adapter.ts";
 import { getHarnessAdapter } from "../harnesses/registry.ts";
-import { loadProjectsConfig } from "../projects/registry.ts";
 import {
   resolveProfileSkills,
   SkillResolutionError,
@@ -29,12 +28,13 @@ import {
 } from "../skills/resolve.ts";
 import type { EnvMap } from "../types.ts";
 import {
-  resolveHarnessId,
-  resolveProfileName,
-  resolveProjectTarget,
+  resolveSessionInputs,
   type HarnessResolutionSource,
   type ProfileResolutionSource,
 } from "./resolve.ts";
+import { compareStrings } from "../util/compare.ts";
+import { loadInstructionBlocks } from "./compiler.ts";
+import { sha256Text } from "../util/hash.ts";
 
 export type IsolationStatus = "supported" | "unsupported" | "unverified" | "unavailable";
 
@@ -120,13 +120,7 @@ const PROJECT_NATIVE_INSTRUCTION_FILES = [
   "CLAUDE.local.md",
 ] as const;
 
-function compareStrings(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
 
-function sha256Text(text: string): string {
-  return `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
-}
 
 export function classifyIsolationStatus(
   installation: HarnessInstallation | null,
@@ -204,44 +198,15 @@ async function readInstructionSourcesReadOnly(
   profile: LoadedProfile,
   projectRealPath: string,
 ): Promise<InspectInstructionSource[]> {
-  const sources: InspectInstructionSource[] = [];
-
-  // 1. Common instructions (~/.cosplay/AGENTS.md)
-  try {
-    const raw = await readFile(paths.commonInstructionsFile, "utf8");
-    if (raw.trim().length > 0) {
-      const normalized = `${raw.trimEnd()}\n`;
-      sources.push({
-        kind: "common",
-        managedBy: "cosplay",
-        path: paths.commonInstructionsFile,
-        digest: sha256Text(normalized),
-      });
-    }
-  } catch (err) {
-    if ((err as NodeJS.ErrnoException).code !== "ENOENT") {
-      const detail = err instanceof Error ? err.message : String(err);
-      throw new ConfigError(
-        `Failed to read common instructions ${paths.commonInstructionsFile}: ${detail}`,
-        paths.commonInstructionsFile,
-      );
-    }
-  }
-
-  // 2. Profile instructions
-  if (
-    profile.instructionsContent !== undefined &&
-    profile.instructionsContent.trim().length > 0 &&
-    profile.instructionsPath !== undefined
-  ) {
-    const normalized = `${profile.instructionsContent.trimEnd()}\n`;
-    sources.push({
-      kind: "profile",
-      managedBy: "cosplay",
-      path: profile.instructionsPath,
-      digest: sha256Text(normalized),
-    });
-  }
+  // 1-2. Common and profile instructions, read exactly as the compiler reads them.
+  const sources: InspectInstructionSource[] = (await loadInstructionBlocks(paths, profile)).map(
+    (block) => ({
+      kind: block.kind,
+      managedBy: "cosplay" as const,
+      path: block.path,
+      digest: block.digest,
+    }),
+  );
 
   // 3. Project-native instructions noticed in projectRealPath (handled by the harness)
   for (const filename of PROJECT_NATIVE_INSTRUCTION_FILES) {
@@ -283,35 +248,19 @@ export async function inspectSession(
   const getAdapter = options.getAdapter ?? getHarnessAdapter;
   const nativeArgs = [...(options.nativeArgs ?? [])];
 
-  // Read-only resolution of project, config, profile, and harness.
-  const projectsConfig = await loadProjectsConfig(paths.projectsFile);
-  const resolvedTarget = await resolveProjectTarget({
+  // Read-only resolution of project, config, profile, and harness (shared with launch).
+  const {
+    target: resolvedTarget,
+    cosplayConfig,
+    profileName: resolvedProfile,
+    profile,
+    harnessId: resolvedHarness,
+  } = await resolveSessionInputs({
     target: options.projectPath,
     callerCwd,
     paths,
-    projectsConfig,
-  });
-
-  const cosplayConfig = await loadCosplayConfig(paths.cosplayFile);
-
-  const resolvedProfile = resolveProfileName({
     cliProfile: options.profile,
-    projectDefaultProfile: resolvedTarget.project?.default_profile,
-    globalDefaultProfile: cosplayConfig.default_profile,
-    cosplayFile: paths.cosplayFile,
-    projectsFile: paths.projectsFile,
-  });
-
-  const profile = await loadProfile(resolvedProfile.value, paths);
-
-  const resolvedHarness = resolveHarnessId({
     cliHarness: options.harness,
-    projectDefaultHarness: resolvedTarget.project?.default_harness,
-    profileDefaultHarness: profile.defaultHarness,
-    globalDefaultHarness: cosplayConfig.default_harness,
-    cosplayFile: paths.cosplayFile,
-    profileFile: profile.profileFile,
-    projectsFile: paths.projectsFile,
   });
 
   const adapter = getAdapter(resolvedHarness.value);
@@ -429,11 +378,18 @@ export async function inspectSession(
     diagnostics.push(buildPlatformUnverifiedDiagnostic(adapter.id, platformVerification));
   }
 
+  const selectedSkills: SelectedSkillRef[] = resolvedSkills.map((s) => ({
+    id: s.id,
+    visibleName: s.visibleName,
+    frontmatterName: s.frontmatterName,
+    integrity: s.integrity,
+  }));
+
   // Read-only ambient source inspection
   let ambientSources: AmbientSource[] = [];
   if (adapter.inspectAmbient) {
     try {
-      ambientSources = await adapter.inspectAmbient(env, resolvedTarget.realPath);
+      ambientSources = await adapter.inspectAmbient(env, resolvedTarget.realPath, selectedSkills);
     } catch (err) {
       const detail = err instanceof Error ? err.message : String(err);
       diagnostics.push({
@@ -456,6 +412,7 @@ export async function inspectSession(
         profile,
         projectRealPath: resolvedTarget.realPath,
         selectedSkillNames,
+        selectedSkills,
         nativeArgs,
         env,
       });

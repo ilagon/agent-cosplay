@@ -21,8 +21,6 @@ import {
 } from "../harnesses/adapter.ts";
 import { getSupportedHarnessIds, listHarnessAdapters } from "../harnesses/registry.ts";
 import { loadProjectsConfig, type ProjectsConfig } from "../projects/registry.ts";
-import { computeDigestForScannedEntries } from "../skills/digest.ts";
-import { resolveRegistryRevisionPath } from "../skills/import.ts";
 import {
   getSkillVisibleName,
   loadSkillsLock,
@@ -30,9 +28,10 @@ import {
   type SkillsLock,
 } from "../skills/lockfile.ts";
 import { resolveProfileSkills, SkillResolutionError } from "../skills/resolve.ts";
-import { scanSkillEntries, validateSkillFrontmatter } from "../skills/validate.ts";
+import { checkRegistrySkill } from "../skills/verify.ts";
 import type { EnvMap } from "../types.ts";
 import { classifyIsolationStatus, type IsolationStatus } from "./inspect.ts";
+import { compareStrings } from "../util/compare.ts";
 
 export type DoctorScope = "config" | "projects" | "profiles" | "skills" | "harnesses";
 
@@ -125,9 +124,6 @@ export interface RunDoctorOptions {
   readonly includeFake?: boolean;
 }
 
-function compareStrings(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
 
 async function pathStatOrNull(targetPath: string) {
   try {
@@ -146,135 +142,81 @@ async function verifyLockedSkill(
   entry: SkillLockEntry,
   paths: CosplayPaths,
 ): Promise<{ readonly check: DoctorSkillCheck; readonly diagnostic?: DoctorDiagnostic }> {
-  const registryPath = resolveRegistryRevisionPath(paths.registryDir, id, entry.revision);
-  const info = await pathStatOrNull(registryPath);
-
-  if (info === null) {
-    return {
-      check: {
-        id,
-        revision: entry.revision,
-        integrity: entry.integrity,
-        source: entry.source,
-        registryPath,
-        status: "missing",
-        detail: "Registry directory does not exist",
-      },
-      diagnostic: {
-        scope: "skills",
-        subject: id,
-        severity: "error",
-        code: "REGISTRY_SKILL_MISSING",
-        message: `Locked skill "${id}" (revision ${entry.revision}) is missing from the registry at ${registryPath}.`,
-        remediation: `Reinstall or re-import "${id}" from ${entry.source}.`,
-      },
-    };
+  const result = await checkRegistrySkill(id, entry, paths.registryDir);
+  const base = {
+    id,
+    revision: entry.revision,
+    integrity: entry.integrity,
+    source: entry.source,
+    registryPath: result.registryPath,
+  };
+  if (result.ok) {
+    return { check: { ...base, status: "ok" } };
   }
 
-  if (!info.isDirectory()) {
-    return {
-      check: {
-        id,
-        revision: entry.revision,
-        integrity: entry.integrity,
-        source: entry.source,
-        registryPath,
-        status: "invalid",
-        detail: "Registry path is not a directory",
-      },
-      diagnostic: {
-        scope: "skills",
-        subject: id,
-        severity: "error",
-        code: "REGISTRY_SKILL_INVALID",
-        message: `Locked skill "${id}" registry path is not a directory: ${registryPath}.`,
-        remediation: `Remove the invalid path and reinstall "${id}".`,
-      },
-    };
-  }
+  const { registryPath, problem } = result;
+  const reinstall = `Reinstall or re-import "${id}" from ${entry.source}.`;
+  const fail = (
+    status: DoctorSkillCheck["status"],
+    detail: string,
+    code: string,
+    message: string,
+    remediation: string,
+  ) => ({
+    check: { ...base, status, detail },
+    diagnostic: {
+      scope: "skills" as const,
+      subject: id,
+      severity: "error" as const,
+      code,
+      message,
+      remediation,
+    },
+  });
 
-  try {
-    const scanned = await scanSkillEntries(registryPath);
-    const skillMd = scanned.entries.find((e) => e.relPath === "SKILL.md");
-    if (!skillMd || skillMd.kind !== "file") {
-      return {
-        check: {
-          id,
-          revision: entry.revision,
-          integrity: entry.integrity,
-          source: entry.source,
-          registryPath,
-          status: "invalid",
-          detail: "Missing SKILL.md",
-        },
-        diagnostic: {
-          scope: "skills",
-          subject: id,
-          severity: "error",
-          code: "REGISTRY_SKILL_INVALID",
-          message: `Locked skill "${id}" at ${registryPath} is missing required SKILL.md.`,
-          remediation: `Reinstall or re-import "${id}" from ${entry.source}.`,
-        },
-      };
-    }
-
-    const skillMdContent = await readFile(skillMd.absPath, "utf8");
-    validateSkillFrontmatter(skillMdContent, skillMd.absPath);
-
-    const actualDigest = await computeDigestForScannedEntries(scanned.entries);
-    if (actualDigest !== entry.integrity) {
-      return {
-        check: {
-          id,
-          revision: entry.revision,
-          integrity: entry.integrity,
-          source: entry.source,
-          registryPath,
-          status: "digest-mismatch",
-          detail: `Expected ${entry.integrity}, got ${actualDigest}`,
-        },
-        diagnostic: {
-          scope: "skills",
-          subject: id,
-          severity: "error",
-          code: "REGISTRY_DIGEST_MISMATCH",
-          message: `Integrity digest mismatch for locked skill "${id}" (revision ${entry.revision}) at ${registryPath}: expected ${entry.integrity}, got ${actualDigest}.`,
-          remediation: `Restore an untampered revision of "${id}" from ${entry.source}.`,
-        },
-      };
-    }
-
-    return {
-      check: {
-        id,
-        revision: entry.revision,
-        integrity: entry.integrity,
-        source: entry.source,
-        registryPath,
-        status: "ok",
-      },
-    };
-  } catch (err) {
-    const detail = err instanceof Error ? err.message : String(err);
-    return {
-      check: {
-        id,
-        revision: entry.revision,
-        integrity: entry.integrity,
-        source: entry.source,
-        registryPath,
-        status: "invalid",
-        detail,
-      },
-      diagnostic: {
-        scope: "skills",
-        subject: id,
-        severity: "error",
-        code: "REGISTRY_SKILL_INVALID",
-        message: `Locked skill "${id}" at ${registryPath} failed validation: ${detail}`,
-        remediation: `Reinstall or re-import "${id}" from ${entry.source}.`,
-      },
-    };
+  switch (problem.kind) {
+    case "not-found":
+      return fail(
+        "missing",
+        "Registry directory does not exist",
+        "REGISTRY_SKILL_MISSING",
+        `Locked skill "${id}" (revision ${entry.revision}) is missing from the registry at ${registryPath}.`,
+        reinstall,
+      );
+    case "not-directory":
+      return fail(
+        "invalid",
+        "Registry path is not a directory",
+        "REGISTRY_SKILL_INVALID",
+        `Locked skill "${id}" registry path is not a directory: ${registryPath}.`,
+        `Remove the invalid path and reinstall "${id}".`,
+      );
+    case "missing-skill-md":
+      return fail(
+        "invalid",
+        "Missing SKILL.md",
+        "REGISTRY_SKILL_INVALID",
+        `Locked skill "${id}" at ${registryPath} is missing required SKILL.md.`,
+        reinstall,
+      );
+    case "inaccessible":
+    case "invalid-structure":
+    case "invalid-frontmatter":
+      return fail(
+        "invalid",
+        problem.detail,
+        "REGISTRY_SKILL_INVALID",
+        `Locked skill "${id}" at ${registryPath} failed validation: ${problem.detail}`,
+        reinstall,
+      );
+    case "digest-mismatch":
+      return fail(
+        "digest-mismatch",
+        `Expected ${entry.integrity}, got ${problem.actualDigest}`,
+        "REGISTRY_DIGEST_MISMATCH",
+        `Integrity digest mismatch for locked skill "${id}" (revision ${entry.revision}) at ${registryPath}: expected ${entry.integrity}, got ${problem.actualDigest}.`,
+        `Restore an untampered revision of "${id}" from ${entry.source}.`,
+      );
   }
 }
 

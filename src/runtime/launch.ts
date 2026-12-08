@@ -1,18 +1,13 @@
-import { loadCosplayConfig, loadProfile, type LoadedProfile } from "../config/load.ts";
+import type { LoadedProfile } from "../config/load.ts";
 import { resolveCosplayPaths, type CosplayPaths } from "../config/paths.ts";
 import type { CosplayConfig } from "../config/schemas.ts";
 import type { HarnessAdapter, LaunchSpec } from "../harnesses/adapter.ts";
 import { getHarnessAdapter } from "../harnesses/registry.ts";
-import { loadProjectsConfig } from "../projects/registry.ts";
 import { resolveProfileSkills } from "../skills/resolve.ts";
 import type { EnvMap, SessionManifest } from "../types.ts";
 import { compileEnvironment } from "./compiler.ts";
 import { runInteractiveProcess, type InteractiveProcessOutcome } from "./process.ts";
-import {
-  resolveHarnessId,
-  resolveProfileName,
-  resolveProjectTarget,
-} from "./resolve.ts";
+import { resolveSessionInputs } from "./resolve.ts";
 import {
   allocateSessionPaths,
   buildInitialSessionManifest,
@@ -44,41 +39,19 @@ async function resolveLaunchInputs(
   profile: LoadedProfile;
   adapter: HarnessAdapter;
 }> {
-  const projectsConfig = await loadProjectsConfig(paths.projectsFile);
-  const resolvedTarget = await resolveProjectTarget({
+  const resolved = await resolveSessionInputs({
     target: options.projectPath,
     callerCwd,
     paths,
-    projectsConfig,
-  });
-
-  const cosplayConfig = await loadCosplayConfig(paths.cosplayFile);
-
-  const resolvedProfile = resolveProfileName({
     cliProfile: options.profile,
-    projectDefaultProfile: resolvedTarget.project?.default_profile,
-    globalDefaultProfile: cosplayConfig.default_profile,
-    cosplayFile: paths.cosplayFile,
-    projectsFile: paths.projectsFile,
-  });
-
-  const profile = await loadProfile(resolvedProfile.value, paths);
-
-  const resolvedHarness = resolveHarnessId({
     cliHarness: options.harness,
-    projectDefaultHarness: resolvedTarget.project?.default_harness,
-    profileDefaultHarness: profile.defaultHarness,
-    globalDefaultHarness: cosplayConfig.default_harness,
-    cosplayFile: paths.cosplayFile,
-    profileFile: profile.profileFile,
-    projectsFile: paths.projectsFile,
   });
 
   return {
-    projectRealPath: resolvedTarget.realPath,
-    cosplayConfig,
-    profile,
-    adapter: getHarnessAdapter(resolvedHarness.value),
+    projectRealPath: resolved.target.realPath,
+    cosplayConfig: resolved.cosplayConfig,
+    profile: resolved.profile,
+    adapter: getHarnessAdapter(resolved.harnessId.value),
   };
 }
 

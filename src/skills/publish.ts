@@ -1,5 +1,5 @@
-import { chmod, copyFile, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import {
   ensureDirectoryForPublish,
   publishDirectoryAtomically,
@@ -8,7 +8,6 @@ import {
 import {
   isUncPath,
   isWindowsDrivePath,
-  isWindowsPlatform,
   pathsEqual,
 } from "../config/platform.ts";
 import { computeSkillDirectoryDigest } from "./digest.ts";
@@ -18,6 +17,7 @@ import {
   QualifiedSkillIdSchema,
   type SkillsLock,
 } from "./lockfile.ts";
+import { materializeSkillEntries } from "./materialize.ts";
 import {
   isPathStrictlyInside,
   type ScannedSkillEntry,
@@ -100,34 +100,6 @@ export function checkDuplicateVisibleName(
   }
 }
 
-export async function stageEntriesToDirectory(
-  entries: readonly ScannedSkillEntry[],
-  stageDir: string,
-): Promise<void> {
-  const stageRoot = resolve(stageDir);
-
-  for (const entry of entries) {
-    const destPath = resolve(stageRoot, ...entry.relPath.split("/"));
-    if (!isPathStrictlyInside(stageRoot, destPath)) {
-      throw new SkillValidationError(
-        `Unsafe destination path "${entry.relPath}" escaped staging directory`,
-        entry.absPath,
-      );
-    }
-
-    if (entry.kind === "dir") {
-      await mkdir(destPath, { recursive: true });
-    } else {
-      await mkdir(dirname(destPath), { recursive: true });
-      await copyFile(entry.absPath, destPath);
-      if (!isWindowsPlatform()) {
-        const safeMode = entry.executable ? 0o755 : 0o644;
-        await chmod(destPath, safeMode);
-      }
-    }
-  }
-}
-
 export async function publishImmutableRevision(
   entries: readonly ScannedSkillEntry[],
   expectedIntegrity: string,
@@ -165,7 +137,7 @@ export async function publishImmutableRevision(
   const stageDir = await mkdtemp(join(tmpDir, stagePrefix));
 
   try {
-    await stageEntriesToDirectory(entries, stageDir);
+    await materializeSkillEntries(entries, stageDir);
     const stagedDigest = await computeSkillDirectoryDigest(stageDir);
     if (stagedDigest !== expectedIntegrity) {
       throw new SkillValidationError(

@@ -298,6 +298,23 @@ describe("interactive launcher", () => {
     expect(recordedSelects[2]?.initialValue).toBe("claude");
   });
 
+  test("skips an invalid profile with a note instead of refusing to start", async () => {
+    const fx = await setupFixture();
+    await createProfile({ name: "broken", paths: fx.paths });
+    await writeFile(join(fx.paths.profilesDir, "broken", "profile.yaml"), "schema_version: [\n", "utf8");
+
+    const { prompts, notes, recordedSelects } = createScriptedPrompts({
+      selects: ["__cwd__", "coding", "claude"],
+      confirms: [false],
+    });
+    const res = await runInteractiveLauncher({ cwd: fx.projectB, env: fx.env, isTTY: true, prompts });
+
+    expect(res).toEqual({ outcome: "cancelled", exitCode: 0 });
+    expect(notes[0]?.title).toBe("Skipped 1 invalid profile(s)");
+    expect(notes[0]?.message).toContain("broken:");
+    expect(recordedSelects[1]?.options.map((o) => o.value)).toEqual(["coding", "marketing"]);
+  });
+
   test("cancelling at any prompt exits cleanly (exitCode 0) with zero writes", async () => {
     const fx = await setupFixture();
     const cancelScripts = [

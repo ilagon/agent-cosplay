@@ -3,6 +3,7 @@ import { basename, resolve } from "node:path";
 import { stringify as stringifyYaml } from "yaml";
 import { z } from "zod";
 import { atomicWriteFile } from "../config/atomic.ts";
+import { withFileLock } from "../config/file-lock.ts";
 import { ConfigError, loadYamlWithSchema } from "../config/load.ts";
 import {
   expandUserPath,
@@ -10,6 +11,7 @@ import {
   type CosplayPaths,
 } from "../config/paths.ts";
 import { ProfileNameSchema } from "../config/schemas.ts";
+import { compareStrings } from "../util/compare.ts";
 
 export const PROJECT_ALIAS_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 
@@ -85,7 +87,7 @@ export async function saveProjectsConfig(
 ): Promise<void> {
   const validated = ProjectsConfigSchema.parse(config);
   const sortedProjects: Record<string, ProjectEntry> = {};
-  const aliases = Object.keys(validated.projects).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const aliases = Object.keys(validated.projects).sort(compareStrings);
   for (const alias of aliases) {
     const entry = validated.projects[alias];
     if (entry) {
@@ -157,28 +159,32 @@ export async function addProject(options: AddProjectOptions): Promise<AddedProje
     throw new Error("Default harness must not be empty.");
   }
 
-  const existing = await loadProjectsConfig(options.paths.projectsFile);
-  const existingEntry = Object.hasOwn(existing.projects, alias)
-    ? existing.projects[alias]
-    : undefined;
-  if (existingEntry) {
-    throw new Error(
-      `Project alias "${alias}" is already registered (points to ${existingEntry.path}).`,
-    );
-  }
-
   const entry: ProjectEntry = {
     path: realProjectPath,
     ...(options.defaultProfile !== undefined ? { default_profile: options.defaultProfile } : {}),
     ...(options.defaultHarness !== undefined ? { default_harness: options.defaultHarness } : {}),
   };
 
-  await saveProjectsConfig(options.paths.projectsFile, {
-    schema_version: 1,
-    projects: {
-      ...existing.projects,
-      [alias]: entry,
-    },
+  // Locked read-modify-write so concurrent `project add` calls never drop each other's aliases.
+  const projectsFile = options.paths.projectsFile;
+  await withFileLock(projectsFile, async () => {
+    const existing = await loadProjectsConfig(projectsFile);
+    const existingEntry = Object.hasOwn(existing.projects, alias)
+      ? existing.projects[alias]
+      : undefined;
+    if (existingEntry) {
+      throw new Error(
+        `Project alias "${alias}" is already registered (points to ${existingEntry.path}).`,
+      );
+    }
+
+    await saveProjectsConfig(projectsFile, {
+      schema_version: 1,
+      projects: {
+        ...existing.projects,
+        [alias]: entry,
+      },
+    });
   });
 
   return {
@@ -191,7 +197,7 @@ export async function addProject(options: AddProjectOptions): Promise<AddedProje
 
 export async function listProjects(paths: CosplayPaths): Promise<ListedProject[]> {
   const config = await loadProjectsConfig(paths.projectsFile);
-  const aliases = Object.keys(config.projects).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const aliases = Object.keys(config.projects).sort(compareStrings);
 
   return aliases.map((alias) => {
     const entry = config.projects[alias]!;

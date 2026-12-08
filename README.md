@@ -79,7 +79,7 @@ When you run `cosplay run <target>`, Cosplay goes through these steps:
 
 1. **Resolve.** Cosplay resolves the project (alias or path), the profile and the harness using the [precedence rules](#resolution-precedence).
 2. **Check.** The harness adapter scans for ambient sources the harness would load by itself, such as user-global skills, rules, plugins and memory. It decides whether each one can be suppressed. If something can't be suppressed, the launch is refused before any state is created, and you get concrete steps to fix it.
-3. **Compile.** Cosplay merges the common instructions with the profile's instructions. It copies the selected skills from the registry into an environment directory. The directory name is a hash of the profile snapshot, the skill digests, the harness version and the adapter version. A later launch with identical inputs reuses the cached environment. Environments are immutable and are never deleted when a session exits, so native resume keeps working.
+3. **Compile.** Cosplay merges the common instructions with the profile's instructions. It copies the selected skills from the registry into an environment directory. The directory name is a hash of the profile snapshot, the skill digests, the harness version and the adapter version. A later launch with identical inputs reuses the cached environment. Environments are immutable and are kept after a session exits, so you can still inspect what a session ran with.
 4. **Launch.** Cosplay starts the real harness binary in the **real project `cwd`**. It passes isolation flags that point at the compiled environment, and it forwards any native arguments you gave after `--`. Your existing native login is used as it is.
 5. **Record.** Each session gets an ID, a runtime directory and a manifest (`running` → `completed` / `interrupted` / `failed`) under `sessions/`.
 
@@ -273,7 +273,11 @@ cosplay as coding -- agy                   # workspace defaults to the current d
 
 Running a bare `cosplay` in an interactive terminal opens the **interactive launcher**. If stdin/stdout isn't a TTY, it prints usage and exits with a nonzero status.
 
-> **Reserved flags.** The Claude Code adapter rejects passthrough flags that would break isolation or session pinning, such as `--setting-sources`, `--plugin-dir`, `--append-system-prompt[-file]`, `--settings` and `--resume`. For Antigravity, passing `--add-dir`, `--settings` or `--remote-agent` can override the compiled environment, so avoid them.
+> **Reserved flags.** Both adapters reject passthrough flags that would break isolation, and launch nothing if you pass one. For Claude Code these include `--setting-sources`, `--plugin-dir`, `--append-system-prompt[-file]`, `--settings`, `--add-dir` and the resume flags `--resume`/`-r` and `--continue`/`-c`. For Antigravity they include `--add-dir`, `--settings`, `--remote-agent` and the resume flags `--continue`/`-c`, `--conversation` and `--resume`/`-r`.
+
+### Resuming sessions
+
+Cosplay v0.1 has no resume command, and it rejects the harnesses' resume flags (see above), because a native resume does not know which profile a session was started with. Inside a running session, Claude Code's `/resume` and Antigravity's `/resume` still list every conversation for the project directory, including ones started with other profiles. In Claude Code, resuming another profile's conversation replays that conversation's instructions with the current profile's skills. Only resume conversations that were started with the same profile. A profile-aware `cosplay resume` is an open design question.
 
 ### Resolution precedence
 
@@ -440,10 +444,11 @@ Project layout:
 ```
 src/cli/          entry point, interactive launcher, prompts
 src/commands/     one file per CLI command
-src/config/       paths, platform helpers, schemas (zod), loading, atomic writes
-src/skills/       registry: import, git install, digest, lockfile, enable, picker
+src/config/       paths, platform helpers, schemas (zod), loading, atomic writes, file locks
+src/skills/       registry: import, git install, digest, verify, materialize, lockfile, enable, picker
 src/runtime/      resolve → compile → launch, process runner, sessions, inspect, doctor
-src/harnesses/    adapters: claude, agy, fake (tests)
+src/harnesses/    adapters: claude, agy, fake (tests; source runs only, not in the compiled binary)
+src/util/         small shared helpers: ordering, hashing
 scripts/          cross-shell build, Node distribution smoke, and native smoke runners
 docs/             harness compatibility evidence, agent docs, ADRs
 ```
