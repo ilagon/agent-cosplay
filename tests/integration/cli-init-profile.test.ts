@@ -1,43 +1,29 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { mkdir, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  createExecutableShim,
+  makeTempDirWithCleanup,
+  runCliSubprocess,
+} from "../helpers/process.ts";
 
-const CLI_ENTRY = resolve(import.meta.dir, "../../src/cli/index.ts");
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-init-profile-int-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 async function runCli(
   args: string[],
   options: { cwd?: string; env?: Record<string, string | undefined>; stdin?: string } = {},
 ) {
-  const proc = Bun.spawn([process.execPath, CLI_ENTRY, ...args], {
-    cwd: options.cwd,
-    env: options.env,
-    stdin: options.stdin !== undefined ? new TextEncoder().encode(options.stdin) : "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
+  return runCliSubprocess(args, options);
 }
 
 async function makeEnv(homeSubdir = "home") {
@@ -50,18 +36,12 @@ async function makeEnv(homeSubdir = "home") {
     homeDir,
     xdgDataHome,
     localAppData,
-    env: {
-      ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
-      ...(process.env.COMSPEC ? { COMSPEC: process.env.COMSPEC } : {}),
-      ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
-      ...(process.env.TEMP ? { TEMP: process.env.TEMP } : {}),
-      ...(process.env.TMP ? { TMP: process.env.TMP } : {}),
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    env: buildIsolatedEnv({
       HOME: homeDir,
       USERPROFILE: homeDir,
       LOCALAPPDATA: localAppData,
       XDG_DATA_HOME: xdgDataHome,
-    },
+    }),
   };
 }
 
@@ -383,17 +363,52 @@ describe("cosplay profile edit CLI", () => {
     expect((await runCli(["init"], { env })).exitCode).toBe(0);
     expect((await runCli(["profile", "create", "coding"], { env })).exitCode).toBe(0);
 
-    // Missing EDITOR
+    // Missing EDITOR (OS-appropriate hint, no silent fallback)
     const noEditor = await runCli(["profile", "edit", "coding"], { env });
     expect(noEditor.exitCode).toBe(1);
     expect(noEditor.stderr).toContain("EDITOR");
+    expect(noEditor.stderr).toMatch(process.platform === "win32" ? /notepad/i : /EDITOR=vi/);
 
-    // Terminal-only editor in non-TTY subprocess
+    // Terminal-only editor in non-TTY subprocess (including .exe suffix)
     const ttyEditor = await runCli(["profile", "edit", "coding"], {
       env: { ...env, EDITOR: "vim" },
     });
     expect(ttyEditor.exitCode).toBe(1);
     expect(ttyEditor.stderr).toMatch(/non-interactive|TTY/i);
+
+    const ttyExeEditor = await runCli(["profile", "edit", "coding"], {
+      env: { ...env, EDITOR: "nvim.exe" },
+    });
+    expect(ttyExeEditor.exitCode).toBe(1);
+    expect(ttyExeEditor.stderr).toMatch(/non-interactive|TTY/i);
+
+    // Cross-platform .cmd / POSIX shim editor resolved via PATH
+    const shimBinDir = join(root, "editor shims");
+    const editorShim = await createExecutableShim({
+      dir: shimBinDir,
+      name: "shim-editor",
+      scriptContent: [
+        'import { readFileSync, writeFileSync } from "node:fs";',
+        "const target = process.argv[process.argv.length - 1];",
+        'if (!target) process.exit(2);',
+        'const existing = readFileSync(target, "utf8");',
+        'writeFileSync(target, `${existing}description: Edited via PATH shim\\n`, "utf8");',
+      ].join("\n"),
+    });
+    const shimEdit = await runCli(["profile", "edit", "coding"], {
+      env: buildIsolatedEnv(
+        {
+          ...env,
+          EDITOR: `${editorShim.name} --wait --marker '$HOME;echo NO'`,
+        },
+        { prependPath: [shimBinDir] },
+      ),
+    });
+    expect(shimEdit.exitCode).toBe(0);
+    const listedAfterShim = JSON.parse(
+      (await runCli(["profile", "list", "--json"], { env })).stdout,
+    ) as Array<{ description?: string }>;
+    expect(listedAfterShim[0]?.description).toBe("Edited via PATH shim");
 
     // Missing editor executable
     const missingBin = await runCli(["profile", "edit", "coding"], {

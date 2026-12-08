@@ -1,4 +1,5 @@
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   Capabilities,
   Diagnostic,
@@ -9,7 +10,7 @@ import type {
 } from "./adapter.ts";
 import type { EnvMap, SessionManifest } from "../types.ts";
 
-const FAKE_BIN_PATH = resolve(import.meta.dir, "./fake-bin.ts");
+const FAKE_BIN_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "./fake-bin.ts");
 
 export class FakeHarnessAdapter implements HarnessAdapter {
   readonly id = "fake";

@@ -1,5 +1,4 @@
 import {
-  access,
   chmod,
   copyFile,
   lstat,
@@ -10,10 +9,10 @@ import {
   stat,
   symlink,
 } from "node:fs/promises";
-import { constants as fsConstants } from "node:fs";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { atomicWriteFile } from "../config/atomic.ts";
 import { getEnvValue, resolveHomeDir } from "../config/platform.ts";
+import { resolveExecutable, runCapturedProcess } from "../runtime/process.ts";
 import { isPathStrictlyInside } from "../skills/validate.ts";
 import type {
   AmbientSource,
@@ -211,16 +210,6 @@ function compareStrings(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function filterDefinedEnv(env: EnvMap): Record<string, string> {
-  const clean: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (value !== undefined) {
-      clean[key] = value;
-    }
-  }
-  return clean;
-}
-
 function resolveClaudeUserDir(env: EnvMap): string {
   const configured = getEnvValue(env, "CLAUDE_CONFIG_DIR")?.trim();
   if (configured && configured.length > 0) {
@@ -239,38 +228,12 @@ function parseDelimitedEnvPaths(raw: string | undefined): string[] {
     .filter((segment) => segment.length > 0);
 }
 
-async function isExecutableFile(candidatePath: string): Promise<boolean> {
-  try {
-    const info = await stat(candidatePath);
-    if (!info.isFile()) {
-      return false;
-    }
-    await access(candidatePath, fsConstants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function resolveClaudeBinary(env: EnvMap): Promise<string | null> {
   const override = getEnvValue(env, "COSPLAY_CLAUDE_BIN")?.trim();
   if (override !== undefined && override.length > 0) {
-    const candidate = isAbsolute(override) ? override : resolve(override);
-    return (await isExecutableFile(candidate)) ? candidate : null;
+    return resolveExecutable(override, { env });
   }
-
-  const pathValue = getEnvValue(env, "PATH") ?? "";
-  for (const dir of pathValue.split(delimiter)) {
-    if (!dir) {
-      continue;
-    }
-    const candidate = join(dir, "claude");
-    if (await isExecutableFile(candidate)) {
-      return candidate;
-    }
-  }
-
-  return null;
+  return resolveExecutable("claude", { env });
 }
 
 function parseClaudeVersion(rawOutput: string): string | null {
@@ -562,17 +525,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     }
 
     try {
-      const proc = Bun.spawn([executable, "--version"], {
-        env: filterDefinedEnv(env),
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-
-      const [stdout, exitCode] = await Promise.all([
-        new Response(proc.stdout).text(),
-        proc.exited,
-      ]);
+      const { stdout, exitCode } = await runCapturedProcess(executable, ["--version"], { env });
 
       if (exitCode !== 0) {
         return null;

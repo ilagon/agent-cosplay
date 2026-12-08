@@ -1,5 +1,5 @@
-#!/usr/bin/env bun
-import { readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
+#!/usr/bin/env node
+import { existsSync, readdirSync, readFileSync, statSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
 import { atomicWriteFile } from "../config/atomic.ts";
 import { redactEnv } from "../diagnostics/redaction.ts";
@@ -32,6 +32,7 @@ const instructionsFile = process.env.COSPLAY_INSTRUCTIONS_FILE;
 const skillsDir = process.env.COSPLAY_SKILLS_DIR;
 const recordPath = process.env.COSPLAY_FAKE_HARNESS_RECORD;
 const readyFile = process.env.COSPLAY_FAKE_HARNESS_READY_FILE;
+const continueFile = process.env.COSPLAY_FAKE_HARNESS_CONTINUE_FILE;
 const waitForSignal = process.env.COSPLAY_FAKE_HARNESS_WAIT_FOR_SIGNAL === "1";
 const echoStdin = process.env.COSPLAY_FAKE_HARNESS_ECHO_STDIN === "1";
 const stdoutText = process.env.COSPLAY_FAKE_HARNESS_STDOUT;
@@ -134,14 +135,27 @@ if (stderrText !== undefined) {
   process.stderr.write(stderrText);
 }
 
+async function readStdinText(): Promise<string> {
+  const chunks: Buffer[] = [];
+  for await (const chunk of process.stdin) {
+    chunks.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+  }
+  return Buffer.concat(chunks).toString("utf8");
+}
+
 if (echoStdin) {
-  const input = await Bun.stdin.text();
+  const input = await readStdinText();
   process.stdout.write(input);
 }
 
 if (waitForSignal) {
-  await new Promise<void>(() => {
-    for (const sig of ["SIGINT", "SIGTERM", "SIGHUP"] as const) {
+  const watchedSignals: readonly NodeJS.Signals[] =
+    process.platform === "win32"
+      ? ["SIGINT", "SIGTERM", "SIGBREAK"]
+      : ["SIGINT", "SIGTERM", "SIGHUP"];
+
+  await new Promise<void>((resolveWait) => {
+    for (const sig of watchedSignals) {
       process.on(sig, () => {
         writeRecordsSync(sig);
         const code = exitCodeRaw !== undefined ? Number(exitCodeRaw) : signalToExitCode(sig);
@@ -153,10 +167,23 @@ if (waitForSignal) {
       writeFileSync(readyFile, `${process.pid}\n`, "utf8");
     }
 
-    // Keep event loop alive until signaled (safety timeout 30s)
-    setTimeout(() => {
+    if (continueFile) {
+      const poll = setInterval(() => {
+        if (existsSync(continueFile)) {
+          clearInterval(poll);
+          resolveWait();
+        }
+      }, 20);
+      poll.unref();
+    }
+
+    // Keep event loop alive until signaled or released (safety timeout 30s)
+    const timer = setTimeout(() => {
       process.exit(124);
     }, 30_000);
+    if (continueFile) {
+      timer.unref();
+    }
   });
 }
 
