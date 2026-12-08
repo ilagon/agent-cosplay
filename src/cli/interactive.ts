@@ -160,9 +160,18 @@ export async function runInteractiveLauncher(
 
   const cosplayConfig = await loadCosplayConfig(paths.cosplayFile);
   const listedProjects = await listProjects(paths);
-  const profiles = await listProfiles(paths);
+  const listedProfiles = await listProfiles(paths);
+  const brokenProfiles = listedProfiles.filter((p) => p.error !== undefined);
+  const profiles = listedProfiles.filter((p) => p.error === undefined);
 
   if (profiles.length === 0) {
+    if (brokenProfiles.length > 0) {
+      throw new Error(
+        `No valid profiles found. Fix these profiles first:\n${brokenProfiles
+          .map((p) => `  ${p.name}: ${p.error}`)
+          .join("\n")}`,
+      );
+    }
     throw new Error('No profiles found. Create one with "cosplay profile create <name>".');
   }
 
@@ -177,6 +186,13 @@ export async function runInteractiveLauncher(
   }
 
   prompts.intro("cosplay — Same agent. Different character.");
+
+  if (brokenProfiles.length > 0) {
+    prompts.note(
+      brokenProfiles.map((p) => `${p.name}: ${redactText(p.error ?? "", env)}`).join("\n"),
+      `Skipped ${brokenProfiles.length} invalid profile(s)`,
+    );
+  }
 
   // 1. Project selection (registered or current directory)
   const callerCwdReal = await realpath(callerCwd).catch(() => resolve(callerCwd));

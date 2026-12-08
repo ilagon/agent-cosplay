@@ -1,28 +1,19 @@
-import { loadCosplayConfig, loadProfile, type LoadedProfile } from "../config/load.ts";
+import type { LoadedProfile } from "../config/load.ts";
 import { resolveCosplayPaths, type CosplayPaths } from "../config/paths.ts";
 import type { CosplayConfig } from "../config/schemas.ts";
 import type { HarnessAdapter, LaunchSpec } from "../harnesses/adapter.ts";
 import { getHarnessAdapter } from "../harnesses/registry.ts";
-import { loadProjectsConfig } from "../projects/registry.ts";
 import { resolveProfileSkills } from "../skills/resolve.ts";
-import {
-  signalToExitCode,
-  type EnvMap,
-  type SessionManifest,
-  type SessionStatus,
-} from "../types.ts";
+import type { EnvMap, SessionManifest, SessionStatus } from "../types.ts";
 import { compileEnvironment } from "./compiler.ts";
-import {
-  resolveHarnessId,
-  resolveProfileName,
-  resolveProjectTarget,
-} from "./resolve.ts";
+import { resolveSessionInputs } from "./resolve.ts";
 import {
   allocateSessionPaths,
   buildInitialSessionManifest,
   ensureSessionRuntimeDir,
   writeSessionManifest,
 } from "./session.ts";
+import { spawnWithSignalForwarding } from "../util/spawn.ts";
 
 export interface RunSessionOptions {
   readonly projectPath: string;
@@ -38,18 +29,6 @@ export interface RunSessionResult {
   readonly manifest: SessionManifest;
 }
 
-const FORWARDED_SIGNALS: readonly NodeJS.Signals[] = ["SIGINT", "SIGTERM", "SIGHUP"];
-
-function filterDefinedEnv(env: EnvMap): Record<string, string> {
-  const clean: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (value !== undefined) {
-      clean[key] = value;
-    }
-  }
-  return clean;
-}
-
 async function resolveLaunchInputs(
   options: RunSessionOptions,
   paths: CosplayPaths,
@@ -60,41 +39,19 @@ async function resolveLaunchInputs(
   profile: LoadedProfile;
   adapter: HarnessAdapter;
 }> {
-  const projectsConfig = await loadProjectsConfig(paths.projectsFile);
-  const resolvedTarget = await resolveProjectTarget({
+  const resolved = await resolveSessionInputs({
     target: options.projectPath,
     callerCwd,
     paths,
-    projectsConfig,
-  });
-
-  const cosplayConfig = await loadCosplayConfig(paths.cosplayFile);
-
-  const resolvedProfile = resolveProfileName({
     cliProfile: options.profile,
-    projectDefaultProfile: resolvedTarget.project?.default_profile,
-    globalDefaultProfile: cosplayConfig.default_profile,
-    cosplayFile: paths.cosplayFile,
-    projectsFile: paths.projectsFile,
-  });
-
-  const profile = await loadProfile(resolvedProfile.value, paths);
-
-  const resolvedHarness = resolveHarnessId({
     cliHarness: options.harness,
-    projectDefaultHarness: resolvedTarget.project?.default_harness,
-    profileDefaultHarness: profile.defaultHarness,
-    globalDefaultHarness: cosplayConfig.default_harness,
-    cosplayFile: paths.cosplayFile,
-    profileFile: profile.profileFile,
-    projectsFile: paths.projectsFile,
   });
 
   return {
-    projectRealPath: resolvedTarget.realPath,
-    cosplayConfig,
-    profile,
-    adapter: getHarnessAdapter(resolvedHarness.value),
+    projectRealPath: resolved.target.realPath,
+    cosplayConfig: resolved.cosplayConfig,
+    profile: resolved.profile,
+    adapter: getHarnessAdapter(resolved.harnessId.value),
   };
 }
 
@@ -105,66 +62,24 @@ interface ChildOutcome {
 }
 
 async function spawnAndWait(spec: LaunchSpec): Promise<ChildOutcome> {
-  const child = Bun.spawn([spec.executable, ...spec.args], {
+  const result = await spawnWithSignalForwarding([spec.executable, ...spec.args], {
     cwd: spec.cwd,
-    env: filterDefinedEnv(spec.env),
-    stdin: "inherit",
-    stdout: "inherit",
-    stderr: "inherit",
+    env: spec.env,
   });
 
-  let forwardedSignal: NodeJS.Signals | null = null;
-  const listeners = new Map<NodeJS.Signals, () => void>();
-
-  for (const sig of FORWARDED_SIGNALS) {
-    const handler = () => {
-      forwardedSignal ??= sig;
-      try {
-        child.kill(sig);
-      } catch {
-        // Child may already have exited.
-      }
-    };
-    listeners.set(sig, handler);
-    process.on(sig, handler);
+  if (result.signal !== null) {
+    return { exitCode: result.code, status: "interrupted", signal: result.signal };
   }
-
-  try {
-    await child.exited;
-  } finally {
-    for (const [sig, handler] of listeners) {
-      process.off(sig, handler);
-    }
-  }
-
-  const childSignal =
-    child.signalCode === null
-      ? undefined
-      : typeof child.signalCode === "number"
-        ? String(child.signalCode)
-        : child.signalCode;
-
-  if (childSignal !== undefined) {
-    const exitCode = signalToExitCode(child.signalCode ?? childSignal);
-    return { exitCode, status: "interrupted", signal: childSignal };
-  }
-
-  const exitCode =
-    child.exitCode !== null
-      ? child.exitCode
-      : forwardedSignal !== null
-        ? signalToExitCode(forwardedSignal)
-        : 1;
 
   // If a signal was forwarded and the child caught it and exited cleanly (0),
   // treat the session as completed rather than interrupted.
-  if (forwardedSignal !== null && exitCode !== 0) {
-    return { exitCode, status: "interrupted", signal: forwardedSignal };
+  if (result.forwardedSignal !== null && result.code !== 0) {
+    return { exitCode: result.code, status: "interrupted", signal: result.forwardedSignal };
   }
 
   return {
-    exitCode,
-    status: exitCode === 0 ? "completed" : "failed",
+    exitCode: result.code,
+    status: result.code === 0 ? "completed" : "failed",
   };
 }
 

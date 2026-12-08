@@ -1,19 +1,7 @@
-import {
-  access,
-  chmod,
-  copyFile,
-  lstat,
-  mkdir,
-  readdir,
-  readFile,
-  readlink,
-  stat,
-  symlink,
-} from "node:fs/promises";
-import { constants as fsConstants } from "node:fs";
-import { homedir } from "node:os";
-import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
+import { lstat, mkdir, readdir, readFile, stat } from "node:fs/promises";
+import { delimiter, isAbsolute, join, resolve } from "node:path";
 import { atomicWriteFile } from "../config/atomic.ts";
+import { materializeSkillDirectory } from "../skills/materialize.ts";
 import { isPathStrictlyInside } from "../skills/validate.ts";
 import type {
   AmbientSource,
@@ -26,6 +14,9 @@ import type {
   LaunchSpec,
 } from "./adapter.ts";
 import type { EnvMap, SessionManifest } from "../types.ts";
+import { compareStrings } from "../util/compare.ts";
+import { filterDefinedEnv, resolveHomeDir } from "../util/env.ts";
+import { findOnPath, isExecutableFile } from "../util/executable.ts";
 
 const RESERVED_LONG_FLAGS: ReadonlySet<string> = new Set([
   "--setting-sources",
@@ -207,23 +198,6 @@ async function loadAndValidateProfileSettings(configPath: string): Promise<{
   };
 }
 
-function compareStrings(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function filterDefinedEnv(env: EnvMap): Record<string, string> {
-  const clean: Record<string, string> = {};
-  for (const [key, value] of Object.entries(env)) {
-    if (value !== undefined) {
-      clean[key] = value;
-    }
-  }
-  return clean;
-}
-
-function resolveHomeDir(env: EnvMap): string {
-  return env.HOME && env.HOME.trim().length > 0 ? env.HOME : homedir();
-}
 
 function resolveClaudeUserDir(env: EnvMap): string {
   const configured = env.CLAUDE_CONFIG_DIR?.trim();
@@ -243,19 +217,6 @@ function parseDelimitedEnvPaths(raw: string | undefined): string[] {
     .filter((segment) => segment.length > 0);
 }
 
-async function isExecutableFile(candidatePath: string): Promise<boolean> {
-  try {
-    const info = await stat(candidatePath);
-    if (!info.isFile()) {
-      return false;
-    }
-    await access(candidatePath, fsConstants.X_OK);
-    return true;
-  } catch {
-    return false;
-  }
-}
-
 async function resolveClaudeBinary(env: EnvMap): Promise<string | null> {
   const override = env.COSPLAY_CLAUDE_BIN?.trim();
   if (override !== undefined && override.length > 0) {
@@ -263,18 +224,7 @@ async function resolveClaudeBinary(env: EnvMap): Promise<string | null> {
     return (await isExecutableFile(candidate)) ? candidate : null;
   }
 
-  const pathValue = env.PATH ?? "";
-  for (const dir of pathValue.split(delimiter)) {
-    if (!dir) {
-      continue;
-    }
-    const candidate = join(dir, "claude");
-    if (await isExecutableFile(candidate)) {
-      return candidate;
-    }
-  }
-
-  return null;
+  return findOnPath("claude", env);
 }
 
 function parseClaudeVersion(rawOutput: string): string | null {
@@ -363,57 +313,6 @@ async function readUserStatusLine(settingsPath: string): Promise<Record<string, 
   }
 
   return undefined;
-}
-
-async function copyDirectoryWithoutHardlinks(
-  srcDir: string,
-  destDir: string,
-  destRoot: string = resolve(destDir),
-): Promise<void> {
-  const srcRoot = resolve(srcDir);
-  const currentDest = resolve(destDir);
-  await mkdir(currentDest, { recursive: true });
-
-  const entries = (await readdir(srcRoot)).sort(compareStrings);
-  for (const name of entries) {
-    const srcEntry = join(srcRoot, name);
-    const destEntry = resolve(currentDest, name);
-    if (!isPathStrictlyInside(destRoot, destEntry)) {
-      throw new Error(`Unsafe skill path "${name}" escaped destination directory "${destRoot}".`);
-    }
-
-    const info = await lstat(srcEntry);
-    if (info.isDirectory()) {
-      await copyDirectoryWithoutHardlinks(srcEntry, destEntry, destRoot);
-    } else if (info.isFile()) {
-      await mkdir(dirname(destEntry), { recursive: true });
-      await copyFile(srcEntry, destEntry);
-      const isExecutable = (info.mode & 0o111) !== 0;
-      await chmod(destEntry, isExecutable ? 0o755 : 0o644);
-
-      const destInfo = await lstat(destEntry);
-      if (destInfo.ino === info.ino || destInfo.nlink !== 1) {
-        throw new Error(
-          `Materialized plugin skill file "${destEntry}" appears hardlinked to "${srcEntry}"; aborting.`,
-        );
-      }
-    } else if (info.isSymbolicLink()) {
-      const linkTarget = await readlink(srcEntry);
-      if (isAbsolute(linkTarget)) {
-        throw new Error(
-          `Absolute symlink "${linkTarget}" inside skill directory "${srcRoot}" is not allowed.`,
-        );
-      }
-      const resolvedTarget = resolve(dirname(destEntry), linkTarget);
-      if (!isPathStrictlyInside(destRoot, resolvedTarget)) {
-        throw new Error(
-          `Symlink "${name}" -> "${linkTarget}" escapes plugin skill directory "${destRoot}".`,
-        );
-      }
-      await mkdir(dirname(destEntry), { recursive: true });
-      await symlink(linkTarget, destEntry);
-    }
-  }
 }
 
 async function inspectUserSettingsSummary(
@@ -859,7 +758,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
             `Unsafe visible skill name "${skill.visibleName}" escaped plugin skills directory.`,
           );
         }
-        await copyDirectoryWithoutHardlinks(skill.path, destSkillDir, destSkillDir);
+        await materializeSkillDirectory(skill.path, destSkillDir);
       }
     }
 

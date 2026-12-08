@@ -1,8 +1,4 @@
-import { createHash } from "node:crypto";
 import {
-  chmod,
-  copyFile,
-  lstat,
   mkdir,
   mkdtemp,
   readdir,
@@ -10,7 +6,6 @@ import {
   rename,
   rm,
   stat,
-  symlink,
   writeFile,
 } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
@@ -19,7 +14,10 @@ import { resolveCompiledEnvironmentDir, type CosplayPaths } from "../config/path
 import type { CosplayConfig } from "../config/schemas.ts";
 import { computeSkillDirectoryDigest } from "../skills/digest.ts";
 import type { ResolvedSkill, ResolvedSkillOrigin } from "../skills/resolve.ts";
-import { isPathStrictlyInside, type ScannedSkillEntry } from "../skills/validate.ts";
+import { materializeSkillEntries } from "../skills/materialize.ts";
+import { isPathStrictlyInside } from "../skills/validate.ts";
+import { compareStrings } from "../util/compare.ts";
+import { sha256Buffer, sha256Text } from "../util/hash.ts";
 
 const COMPILER_FORMAT_VERSION = 1;
 
@@ -67,7 +65,7 @@ export interface CompileEnvironmentInput {
   readonly adapterVersion: string;
 }
 
-interface LoadedInstructionBlock {
+export interface LoadedInstructionBlock {
   readonly kind: "common" | "profile";
   readonly path: string;
   readonly content: string;
@@ -95,17 +93,6 @@ interface EnvironmentMetadata {
   }[];
 }
 
-function compareStrings(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
-
-function sha256Text(text: string): string {
-  return `sha256:${createHash("sha256").update(text, "utf8").digest("hex")}`;
-}
-
-function sha256Buffer(buf: Buffer): string {
-  return `sha256:${createHash("sha256").update(buf).digest("hex")}`;
-}
 
 function canonicalizeValue(value: unknown): unknown {
   if (Array.isArray(value)) {
@@ -133,7 +120,8 @@ function escapeProvenanceAttr(value: string): string {
   return value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("-->", "--\\>");
 }
 
-async function loadInstructionBlocks(
+/** Reads and normalizes the common and profile instructions; shared with `inspect`. */
+export async function loadInstructionBlocks(
   paths: CosplayPaths,
   profile: LoadedProfile,
 ): Promise<readonly LoadedInstructionBlock[]> {
@@ -220,42 +208,6 @@ async function buildCanonicalHarnessesSnapshot(
   }
 
   return out;
-}
-
-async function copySkillEntriesWithoutHardlinks(
-  entries: readonly ScannedSkillEntry[],
-  destSkillDir: string,
-): Promise<void> {
-  const destRoot = resolve(destSkillDir);
-  await mkdir(destRoot, { recursive: true });
-
-  for (const entry of entries) {
-    const destPath = resolve(destRoot, ...entry.relPath.split("/"));
-    if (!isPathStrictlyInside(destRoot, destPath)) {
-      throw new Error(
-        `Unsafe materialized destination path "${entry.relPath}" escaped skill directory ${destRoot}`,
-      );
-    }
-
-    if (entry.kind === "dir") {
-      await mkdir(destPath, { recursive: true });
-    } else if (entry.kind === "file") {
-      await mkdir(dirname(destPath), { recursive: true });
-      await copyFile(entry.absPath, destPath);
-      const safeMode = entry.executable ? 0o755 : 0o644;
-      await chmod(destPath, safeMode);
-
-      const [srcStat, destStat] = await Promise.all([lstat(entry.absPath), lstat(destPath)]);
-      if (destStat.ino === srcStat.ino || destStat.nlink !== 1) {
-        throw new Error(
-          `Materialized file "${destPath}" appears hardlinked to registry file "${entry.absPath}"; aborting`,
-        );
-      }
-    } else {
-      await mkdir(dirname(destPath), { recursive: true });
-      await symlink(entry.linkTarget, destPath);
-    }
-  }
 }
 
 async function verifyPublishedEnvironment(
@@ -519,7 +471,7 @@ export async function compileEnvironment(
         );
       }
 
-      await copySkillEntriesWithoutHardlinks(skill.entries, destSkillDir);
+      await materializeSkillEntries(skill.entries, destSkillDir);
       const materializedDigest = await computeSkillDirectoryDigest(destSkillDir);
       if (materializedDigest !== skill.integrity) {
         throw new Error(

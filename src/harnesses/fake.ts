@@ -1,3 +1,4 @@
+import { existsSync } from "node:fs";
 import { resolve } from "node:path";
 import type {
   Capabilities,
@@ -10,6 +11,15 @@ import type {
 import type { EnvMap, SessionManifest } from "../types.ts";
 
 const FAKE_BIN_PATH = resolve(import.meta.dir, "./fake-bin.ts");
+
+/**
+ * The fake harness re-runs the current executable on fake-bin.ts, which only exists when
+ * Cosplay runs from source (tests, `bun run dev`). A compiled binary does not embed it, so
+ * the fake harness is not offered there at all.
+ */
+export function isFakeHarnessAvailable(): boolean {
+  return existsSync(FAKE_BIN_PATH);
+}
 
 export class FakeHarnessAdapter implements HarnessAdapter {
   readonly id = "fake";

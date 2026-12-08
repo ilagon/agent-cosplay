@@ -2,6 +2,7 @@ import { stat } from "node:fs/promises";
 import { join } from "node:path";
 import { stringify as stringifyYaml } from "yaml";
 import { atomicWriteFile } from "../config/atomic.ts";
+import { withFileLock } from "../config/file-lock.ts";
 import { ConfigError, loadYamlWithSchema } from "../config/load.ts";
 import type { CosplayPaths } from "../config/paths.ts";
 import {
@@ -16,6 +17,7 @@ import {
   loadSkillsLock,
   type SkillsLock,
 } from "./lockfile.ts";
+import { compareStrings } from "../util/compare.ts";
 
 export type SkillTargetResolutionKind = "skill" | "package" | "short_name" | "literal";
 
@@ -55,9 +57,6 @@ export class SkillSelectionError extends Error {
   }
 }
 
-function compareStrings(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
 
 function validateSkillTarget(target: string): void {
   const check = SkillRefSchema.safeParse(target);
@@ -235,6 +234,16 @@ export async function enableSkill(
   paths: CosplayPaths,
 ): Promise<EnableSkillResult> {
   validateSkillTarget(skillRef);
+  // Validate the name and existence before locking so a bad name never creates a directory.
+  const { profileFile: lockedFile } = await loadEditableProfile(profileName, paths);
+  return withFileLock(lockedFile, () => enableSkillLocked(skillRef, profileName, paths));
+}
+
+async function enableSkillLocked(
+  skillRef: string,
+  profileName: string,
+  paths: CosplayPaths,
+): Promise<EnableSkillResult> {
   const { profileFile, config } = await loadEditableProfile(profileName, paths);
   const lock = await loadSkillsLock(paths.skillsLockFile);
 
@@ -292,6 +301,15 @@ export async function disableSkill(
   paths: CosplayPaths,
 ): Promise<DisableSkillResult> {
   validateSkillTarget(skillRef);
+  const { profileFile: lockedFile } = await loadEditableProfile(profileName, paths);
+  return withFileLock(lockedFile, () => disableSkillLocked(skillRef, profileName, paths));
+}
+
+async function disableSkillLocked(
+  skillRef: string,
+  profileName: string,
+  paths: CosplayPaths,
+): Promise<DisableSkillResult> {
   const { profileFile, config } = await loadEditableProfile(profileName, paths);
   const lock = await loadSkillsLock(paths.skillsLockFile);
 

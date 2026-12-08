@@ -1,5 +1,6 @@
 import type { PromptAdapter, PromptOption } from "../cli/prompts.ts";
 import { getSkillPackageId, getSkillVisibleName, type SkillsLock } from "./lockfile.ts";
+import { compareStrings } from "../util/compare.ts";
 
 export interface SkillPackageMember {
   readonly id: string;
@@ -11,9 +12,6 @@ export interface SkillPackageGroup {
   readonly skills: readonly SkillPackageMember[];
 }
 
-function compareStrings(a: string, b: string): number {
-  return a < b ? -1 : a > b ? 1 : 0;
-}
 
 export function groupSkillsByPackage(lock: SkillsLock): SkillPackageGroup[] {
   const byPackage = new Map<string, SkillPackageMember[]>();

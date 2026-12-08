@@ -1,4 +1,6 @@
-export type EnvMap = Readonly<Record<string, string | undefined>>;
+import { constants as osConstants } from "node:os";
+
+export type EnvMap =Readonly<Record<string, string | undefined>>;
 
 export type SessionStatus = "running" | "completed" | "failed" | "interrupted";
 
@@ -28,15 +30,32 @@ export interface SessionManifest {
   readonly runtime_path: string;
 }
 
-export const SIGNAL_NUMBERS: Readonly<Record<string, number>> = {
+/** POSIX numbers for signals that are the same on Linux and macOS; used when the host lacks one. */
+const PORTABLE_SIGNAL_NUMBERS: Readonly<Record<string, number>> = {
   SIGHUP: 1,
   SIGINT: 2,
   SIGQUIT: 3,
+  SIGILL: 4,
+  SIGTRAP: 5,
+  SIGABRT: 6,
+  SIGFPE: 8,
   SIGKILL: 9,
+  SIGSEGV: 11,
+  SIGPIPE: 13,
+  SIGALRM: 14,
   SIGTERM: 15,
 };
 
+/**
+ * Shell convention for a process killed by a signal: 128 + the signal number on this host.
+ * An unrecognised signal name yields 1 (generic failure) instead of a misleading number.
+ */
 export function signalToExitCode(signal: string | number): number {
-  const sigNum = typeof signal === "number" ? signal : (SIGNAL_NUMBERS[signal] ?? 1);
-  return 128 + sigNum;
+  if (typeof signal === "number") {
+    return 128 + signal;
+  }
+  const sigNum =
+    (osConstants.signals as Readonly<Record<string, number | undefined>>)[signal] ??
+    PORTABLE_SIGNAL_NUMBERS[signal];
+  return sigNum === undefined ? 1 : 128 + sigNum;
 }

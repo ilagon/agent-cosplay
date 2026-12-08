@@ -2,8 +2,10 @@ import { stat } from "node:fs/promises";
 import { stringify as stringifyYaml } from "yaml";
 import { z } from "zod";
 import { atomicWriteFile } from "../config/atomic.ts";
+import { withFileLock } from "../config/file-lock.ts";
 import { loadYamlWithSchema } from "../config/load.ts";
 import { SKILL_VISIBLE_NAME_PATTERN } from "./validate.ts";
+import { compareStrings } from "../util/compare.ts";
 
 const REVISION_PATTERN = /^[a-zA-Z0-9][a-zA-Z0-9._-]*$/;
 const INTEGRITY_PATTERN = /^sha256:[a-f0-9]{64}$/;
@@ -101,7 +103,7 @@ export async function loadSkillsLock(lockPath: string): Promise<SkillsLock> {
 export async function saveSkillsLockAtomic(lockPath: string, lock: SkillsLock): Promise<void> {
   const validated = SkillsLockSchema.parse(lock);
   const sortedSkills: Record<string, SkillLockEntry> = {};
-  const sortedIds = Object.keys(validated.skills).sort((a, b) => (a < b ? -1 : a > b ? 1 : 0));
+  const sortedIds = Object.keys(validated.skills).sort(compareStrings);
 
   for (const id of sortedIds) {
     const entry = validated.skills[id];
@@ -117,4 +119,24 @@ export async function saveSkillsLockAtomic(lockPath: string, lock: SkillsLock): 
 
   const yamlText = stringifyYaml(normalized);
   await atomicWriteFile(lockPath, yamlText);
+}
+
+/**
+ * Locked read-modify-write of skills.lock.yaml. `mutate` receives the lockfile as it
+ * is on disk *now* (not an earlier snapshot) and returns the next lockfile, or null to
+ * leave it untouched. Concurrent cosplay commands therefore never drop each other's entries.
+ */
+export async function updateSkillsLock(
+  lockPath: string,
+  mutate: (current: SkillsLock) => SkillsLock | null | Promise<SkillsLock | null>,
+): Promise<SkillsLock> {
+  return withFileLock(lockPath, async () => {
+    const current = await loadSkillsLock(lockPath);
+    const next = await mutate(current);
+    if (next === null) {
+      return current;
+    }
+    await saveSkillsLockAtomic(lockPath, next);
+    return next;
+  });
 }

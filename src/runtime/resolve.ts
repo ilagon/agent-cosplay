@@ -5,7 +5,10 @@ import {
   resolveRelativeToFile,
   type CosplayPaths,
 } from "../config/paths.ts";
+import { loadCosplayConfig, loadProfile, type LoadedProfile } from "../config/load.ts";
+import type { CosplayConfig } from "../config/schemas.ts";
 import {
+  loadProjectsConfig,
   validateDirectoryRealPath,
   type ProjectEntry,
   type ProjectsConfig,
@@ -143,6 +146,63 @@ export async function resolveProjectTarget(
   throw new Error(
     `Unknown project alias "${target}". Register it with "cosplay project add <path> --name ${target}" or pass an explicit path (e.g. "./${target}", "/path/to/project").`,
   );
+}
+
+export interface ResolveSessionInputsInput {
+  readonly target: string;
+  readonly callerCwd: string;
+  readonly paths: CosplayPaths;
+  readonly cliProfile?: string;
+  readonly cliHarness?: string;
+}
+
+export interface ResolvedSessionInputs {
+  readonly target: ResolvedProjectTarget;
+  readonly cosplayConfig: CosplayConfig;
+  readonly profileName: ResolvedValue<ProfileResolutionSource>;
+  readonly profile: LoadedProfile;
+  readonly harnessId: ResolvedValue<HarnessResolutionSource>;
+}
+
+/**
+ * The single read-only resolution of project, config, profile and harness shared by
+ * `run`/`as` (launch) and `inspect`, so inspect always explains what a launch would do.
+ */
+export async function resolveSessionInputs(
+  input: ResolveSessionInputsInput,
+): Promise<ResolvedSessionInputs> {
+  const { paths } = input;
+  const projectsConfig = await loadProjectsConfig(paths.projectsFile);
+  const target = await resolveProjectTarget({
+    target: input.target,
+    callerCwd: input.callerCwd,
+    paths,
+    projectsConfig,
+  });
+
+  const cosplayConfig = await loadCosplayConfig(paths.cosplayFile);
+
+  const profileName = resolveProfileName({
+    cliProfile: input.cliProfile,
+    projectDefaultProfile: target.project?.default_profile,
+    globalDefaultProfile: cosplayConfig.default_profile,
+    cosplayFile: paths.cosplayFile,
+    projectsFile: paths.projectsFile,
+  });
+
+  const profile = await loadProfile(profileName.value, paths);
+
+  const harnessId = resolveHarnessId({
+    cliHarness: input.cliHarness,
+    projectDefaultHarness: target.project?.default_harness,
+    profileDefaultHarness: profile.defaultHarness,
+    globalDefaultHarness: cosplayConfig.default_harness,
+    cosplayFile: paths.cosplayFile,
+    profileFile: profile.profileFile,
+    projectsFile: paths.projectsFile,
+  });
+
+  return { target, cosplayConfig, profileName, profile, harnessId };
 }
 
 export function resolveProfileName(

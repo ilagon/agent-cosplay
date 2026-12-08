@@ -86,7 +86,8 @@ Verified empirically using `tdd` (present in `~/.agents/skills/tdd`):
 - **Adapter exclusion formula:** Compute `skills.json` `exclude` as `(Unmanaged Skill directory names and frontmatter names in ~/.agents/skills and ~/.gemini/config/skills) \ (selected Profile + Global Skills ∪ project skills)`.
 - **Copy requirement:** Per `agy` changelog and docs, workspace `skills.json` `entries` skip paths outside that workspace root (absolute paths, `../`, symlinks). Cosplay must copy selected Skills directly into `<env-dir>/.agents/skills/<name>/`.
 - **Static denylist drift on native resume:** Because `agy` re-reads the saved `<env-dir>/.agents/skills.json` when resuming via bare `agy --conversation <id>`, any new Unmanaged Skill added to `~/.agents/skills/` or `~/.gemini/config/skills/` *after* `<env-dir>` was compiled will not be listed in that static denylist on bare resume.
-- **Passthrough caveat:** Passing `--add-dir`, `--settings`, or `--remote-agent` through to `agy` can bypass or override Cosplay's compiled `<env-dir>` isolation.
+- **Passthrough caveat:** Passing `--add-dir`, `--settings`, or `--remote-agent` through to `agy` can bypass or override Cosplay's compiled `<env-dir>` isolation, so the adapter rejects them (along with the resume flags).
+- **Name collisions the denylist cannot cover:** an Unmanaged Skill whose *directory name* collides with a selected skill is left out of `exclude`. Only an exact directory-name match is verified to be shadowed by the `--add-dir` copy. A case-only match, or a directory named after the selected skill's frontmatter name, is unverified: strict mode allows it only if it is byte-identical to the pinned digest and otherwise fails closed (`AGY_UNMANAGED_SKILL_COLLISION`). A collision on frontmatter name alone is harmless, because `exclude` hides the entry by its directory name.
 
 ### Concurrent Two-Profile Isolation Evidence
 
@@ -217,6 +218,8 @@ Interruption: in print mode, SIGINT to A gave `error_during_execution` and B fin
 
 Flags are not stored with the session, and transcripts live in the shared `~/.claude/projects/<cwd>/`. Native `claude -c`/`-r` can therefore reopen a profile session without isolation. The adapter must record session → profile, resume only with the same profile's flags, and refuse cross-profile resume.
 
+**Status (v0.1):** not implemented. The adapter rejects `-c`/`-r` and there is no `cosplay resume` yet, so v0.1 offers no isolated resume path. In-session `/resume` cannot be blocked by flags and still lists other profiles' sessions. Tracked in `.scratch/cosplay-v0.1/issues/17-session-resume.md`.
+
 ### Running inside Orca (verified interactively 2026-12-07, Orca 1.4.284)
 
 | Orca channel | What it does | With mechanism 1 |
@@ -235,7 +238,7 @@ Known Orca quirk, not caused by Cosplay: after Ctrl-C, `orca agent list` keeps s
 
 ### Constraints for the adapter (ticket 09)
 
-- Reserved passthrough flags: `--setting-sources`, `--plugin-dir`, `--append-system-prompt[-file]`, `--system-prompt[-file]`, `--settings`, `--add-dir`, `--bare`, `--resume`/`-r`, `--continue`/`-c`. Cosplay owns resume.
+- Reserved passthrough flags: `--setting-sources`, `--plugin-dir`, `--append-system-prompt[-file]`, `--system-prompt[-file]`, `--settings`, `--add-dir`, `--bare`, `--resume`/`-r`, `--continue`/`-c`. Cosplay is meant to own resume; until that exists (ticket 17) these flags are simply rejected.
 - With `user` dropped, the rest of the user's `settings.json` (model, permissions, other hooks, enabled plugins) no longer applies. Only `statusLine` is carried over, and other keys could be carried the same way if wanted. Profile settings go through the same `--settings` file.
 - Untested alternative to plugin-namespaced skills: a skills dir passed via `--add-dir`, which the `project` source scans. It also grants file access.
 - Quirk: the project's `CLAUDE.md` is skipped when the project lives under `/private/tmp/claude-*`. Fixtures live under `$HOME`.

@@ -15,6 +15,7 @@ import {
   listHarnessAdapters,
 } from "../../src/harnesses/registry.ts";
 import type { CompiledEnvironment } from "../../src/runtime/compiler.ts";
+import { computeSkillDirectoryDigest } from "../../src/skills/digest.ts";
 
 const tempDirs: string[] = [];
 
@@ -491,6 +492,94 @@ describe("AntigravityAdapter ambient scanning and fail-closed validation", () =>
         await chmod(dirPath, 0o755).catch(() => {});
       }
     }
+  });
+});
+
+describe("AntigravityAdapter same-name collisions between unmanaged and selected skills", () => {
+  test("reports shadowed and identical collisions accurately and fails closed on unverified ones", async () => {
+    const root = await makeTempDir();
+    const projectDir = join(root, "project");
+    await mkdir(projectDir, { recursive: true });
+    const agentsSkills = join(root, ".agents", "skills");
+
+    // Pinned (selected) copies, used for their digests.
+    const pinnedRoot = join(root, "pinned");
+    const grilling = await writeSkillDir(pinnedRoot, "grilling");
+    const tdd = await writeSkillDir(pinnedRoot, "tdd");
+    const codeReview = await writeSkillDir(pinnedRoot, "code-review", "review");
+    const grillingDigest = await computeSkillDirectoryDigest(grilling);
+    const tddDigest = await computeSkillDirectoryDigest(tdd);
+    const codeReviewDigest = await computeSkillDirectoryDigest(codeReview);
+
+    // 1. Exactly the selected directory name: shadowed by --add-dir even though content differs.
+    await writeSkillDir(agentsSkills, "grilling");
+    await writeFile(join(agentsSkills, "grilling", "extra.md"), "drifted\n", "utf8");
+    // 2. Case-only directory collision, byte-identical content: harmless.
+    await writeSkillDir(agentsSkills, "TDD", "tdd");
+    // 3. Directory named after the selected skill's frontmatter name, different content: unverified.
+    await writeSkillDir(agentsSkills, "review", "review");
+    await writeFile(join(agentsSkills, "review", "extra.md"), "older copy\n", "utf8");
+    // 4. Frontmatter-only collision: its directory name is excluded, so it stays suppressed.
+    await writeSkillDir(agentsSkills, "review-old", "review");
+    // 5. No collision at all.
+    await writeSkillDir(agentsSkills, "unrelated");
+
+    const selectedSkills = [
+      { id: "local/grilling", visibleName: "grilling", frontmatterName: "grilling", integrity: grillingDigest },
+      { id: "local/tdd", visibleName: "tdd", frontmatterName: "tdd", integrity: tddDigest },
+      { id: "local/code-review", visibleName: "code-review", frontmatterName: "review", integrity: codeReviewDigest },
+    ];
+
+    const adapter = new AntigravityAdapter();
+    const ambient = await adapter.inspectAmbient({ HOME: root }, projectDir, selectedSkills);
+    const unmanaged = ambient.filter((s) => s.category === "unmanaged-skills");
+
+    expect(unmanaged).toEqual([
+      expect.objectContaining({ status: "suppressed", entries: ["review-old", "unrelated"] }),
+      expect.objectContaining({
+        status: "suppressed",
+        entries: ["grilling"],
+        detail: expect.stringContaining("Shadowed"),
+      }),
+      expect.objectContaining({ status: "allowed", entries: ["TDD"] }),
+      expect.objectContaining({ status: "blocking", path: join(agentsSkills, "review") }),
+    ]);
+
+    const dryRun = await adapter.validateDryRun({
+      installation: makeDummyInstallation(),
+      profile: makeDummyProfile(root),
+      projectRealPath: projectDir,
+      selectedSkillNames: ["grilling", "tdd", "code-review", "review"],
+      selectedSkills,
+      nativeArgs: [],
+      env: { HOME: root },
+    });
+    const collisionErrors = dryRun.filter((d) => d.code === "AGY_UNMANAGED_SKILL_COLLISION");
+    expect(collisionErrors).toHaveLength(1);
+    expect(collisionErrors[0]?.message).toContain(join(agentsSkills, "review"));
+
+    // Without profile context (doctor), nothing is reported as blocking.
+    const doctorView = await adapter.inspectAmbient({ HOME: root }, projectDir);
+    expect(doctorView.filter((s) => s.status === "blocking")).toEqual([]);
+
+    // prepare() fails closed on its own, even when called without validate().
+    const ctx = makeLaunchContext({
+      homeDir: root,
+      projectRealPath: projectDir,
+      skills: [
+        {
+          id: "local/code-review",
+          package: "local",
+          visibleName: "code-review",
+          frontmatterName: "review",
+          revision: codeReviewDigest.slice("sha256:".length),
+          integrity: codeReviewDigest,
+          origin: "profile",
+          path: codeReview,
+        },
+      ],
+    });
+    await expect(adapter.prepare(ctx)).rejects.toThrow("refused strict launch");
   });
 });
 
