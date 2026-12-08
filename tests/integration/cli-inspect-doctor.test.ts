@@ -106,6 +106,7 @@ describe("cosplay inspect & doctor CLI", () => {
       USERPROFILE: homeDir,
       LOCALAPPDATA: localAppData,
       XDG_DATA_HOME: xdgDataHome,
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
       ANTHROPIC_API_KEY: secretApiKey,
       GITHUB_TOKEN: secretToken,
     };
@@ -189,6 +190,7 @@ describe("cosplay inspect & doctor CLI", () => {
       USERPROFILE: homeDir,
       LOCALAPPDATA: localAppData,
       XDG_DATA_HOME: xdgDataHome,
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
       DB_PASSWORD: secretPass,
       OPENAI_API_KEY: "sk-proj-doctor-cli-secret-123456",
     };
@@ -288,6 +290,7 @@ describe("cosplay inspect & doctor CLI help and error handling", () => {
       USERPROFILE: homeDir,
       LOCALAPPDATA: localAppData,
       XDG_DATA_HOME: xdgDataHome,
+      BUN_RUNTIME_TRANSPILER_CACHE_PATH: "0",
     };
 
     expect((await runCli(["init"], { env })).exitCode).toBe(0);

@@ -469,8 +469,8 @@ describe("target resolution (explicit paths vs aliases vs ambiguity)", () => {
   test("projects.yaml accepts native Windows paths and resolveProjectTarget expands ~\\ paths", async () => {
     const root = await makeTempDir();
     const home = join(root, "home");
-    const targetDir = join(home, "dev", "win-app");
-    await mkdir(targetDir, { recursive: true });
+    const singleSegDir = join(home, "win-app");
+    await mkdir(singleSegDir, { recursive: true });
 
     const paths = resolveCosplayPaths({}, home);
     await mkdir(paths.configDir, { recursive: true });
@@ -480,13 +480,19 @@ describe("target resolution (explicit paths vs aliases vs ambiguity)", () => {
         "schema_version: 1",
         "projects:",
         "  winapp:",
-        '    path: "~\\\\dev\\\\win-app"',
+        '    path: "~\\\\win-app"',
         "    default_profile: coding",
+        "  winabs:",
+        '    path: "C:\\\\Work\\\\win-app"',
+        "  winunc:",
+        '    path: "\\\\\\\\server\\\\share\\\\repo"',
       ].join("\n"),
     );
 
     const loaded = await loadProjectsConfig(paths.projectsFile);
-    expect(loaded.projects.winapp?.path).toBe("~\\dev\\win-app");
+    expect(loaded.projects.winapp?.path).toBe("~\\win-app");
+    expect(loaded.projects.winabs?.path).toBe("C:\\Work\\win-app");
+    expect(loaded.projects.winunc?.path).toBe("\\\\server\\share\\repo");
 
     const resolved = await resolveProjectTarget({
       target: "winapp",
@@ -495,16 +501,29 @@ describe("target resolution (explicit paths vs aliases vs ambiguity)", () => {
       projectsConfig: loaded,
     });
     expect(resolved.kind).toBe("alias");
-    expect(resolved.realPath).toBe(await realpath(targetDir));
+    expect(resolved.realPath).toBe(await realpath(singleSegDir));
 
     const directTildeBackslash = await resolveProjectTarget({
-      target: "~\\dev\\win-app",
+      target: "~\\win-app",
       callerCwd: root,
       paths,
       projectsConfig: { schema_version: 1, projects: {} },
     });
     expect(directTildeBackslash.kind).toBe("path");
-    expect(directTildeBackslash.realPath).toBe(await realpath(targetDir));
+    expect(directTildeBackslash.realPath).toBe(await realpath(singleSegDir));
+
+    if (process.platform === "win32") {
+      const nestedDir = join(home, "dev", "nested-win-app");
+      await mkdir(nestedDir, { recursive: true });
+      const nestedResolved = await resolveProjectTarget({
+        target: "~\\dev\\nested-win-app",
+        callerCwd: root,
+        paths,
+        projectsConfig: { schema_version: 1, projects: {} },
+      });
+      expect(nestedResolved.kind).toBe("path");
+      expect(nestedResolved.realPath).toBe(await realpath(nestedDir));
+    }
   });
 
   test("bare name resolves unambiguously when alias points to the same real directory as cwd/<name>", async () => {
