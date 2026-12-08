@@ -1,3 +1,9 @@
+import {
+  getEnvValue,
+  isWindowsDrivePath,
+  isWindowsDriveRoot,
+  normalizePathForComparison,
+} from "../config/platform.ts";
 import type { EnvMap } from "../types.ts";
 
 const SENSITIVE_KEY_PATTERN =
@@ -17,7 +23,27 @@ const INLINE_QUOTED_OR_UPPER_COLON_PATTERN =
 const SENSITIVE_FLAG_NAME_PATTERN =
   /^--?[a-z0-9_-]*(?:api[-_]?key|secret|token|pass(?:word|wd)?|credential|private[-_]?key|auth(?:orization)?|cookie|bearer|access[-_]?key)[a-z0-9_-]*$/i;
 
-const RELEVANT_ENV_KEYS = new Set(["HOME", "XDG_DATA_HOME", "XDG_CONFIG_HOME", "EDITOR", "VISUAL"]);
+const RELEVANT_ENV_KEYS = new Set([
+  "HOME",
+  "USERPROFILE",
+  "LOCALAPPDATA",
+  "APPDATA",
+  "XDG_DATA_HOME",
+  "XDG_CONFIG_HOME",
+  "EDITOR",
+  "VISUAL",
+]);
+const PROTECTED_PATH_ENV_KEYS = [
+  "HOME",
+  "TMPDIR",
+  "XDG_DATA_HOME",
+  "XDG_CONFIG_HOME",
+  "USERPROFILE",
+  "LOCALAPPDATA",
+  "APPDATA",
+  "TEMP",
+  "TMP",
+] as const;
 const RELEVANT_ENV_PREFIXES = [
   "COSPLAY_",
   "CLAUDE_",
@@ -69,18 +95,31 @@ function collectSensitiveEnvValues(env?: EnvMap): string[] {
     return [];
   }
 
-  const protectedPaths = new Set(
-    [env.HOME, env.TMPDIR, env.XDG_DATA_HOME, env.XDG_CONFIG_HOME, "/"].filter(
-      (v): v is string => typeof v === "string" && v.length > 0,
-    ),
-  );
+  const protectedExact = new Set<string>(["/", "\\"]);
+  const protectedWinNormalized = new Set<string>();
+
+  for (const key of PROTECTED_PATH_ENV_KEYS) {
+    const val = getEnvValue(env, key, "win32");
+    if (typeof val === "string" && val.length > 0) {
+      protectedExact.add(val);
+      if (isWindowsDrivePath(val) || val.includes("\\")) {
+        protectedWinNormalized.add(normalizePathForComparison(val, "win32"));
+      }
+    }
+  }
 
   const values = new Set<string>();
   for (const [key, value] of Object.entries(env)) {
     if (value === undefined || value.length < 6) {
       continue;
     }
-    if (protectedPaths.has(value)) {
+    if (protectedExact.has(value) || isWindowsDriveRoot(value)) {
+      continue;
+    }
+    if (
+      (isWindowsDrivePath(value) || value.includes("\\")) &&
+      protectedWinNormalized.has(normalizePathForComparison(value, "win32"))
+    ) {
       continue;
     }
     if (isSensitiveEnvEntry(key, value)) {
@@ -183,10 +222,11 @@ export function redactValue<T>(value: T, env?: EnvMap): T {
 }
 
 function isRelevantEnvKey(key: string): boolean {
-  if (RELEVANT_ENV_KEYS.has(key)) {
+  const upper = key.toUpperCase();
+  if (RELEVANT_ENV_KEYS.has(upper)) {
     return true;
   }
-  return RELEVANT_ENV_PREFIXES.some((prefix) => key.startsWith(prefix));
+  return RELEVANT_ENV_PREFIXES.some((prefix) => upper.startsWith(prefix));
 }
 
 export function buildRedactedEnvSummary(env: EnvMap): RedactedEnvSummary {

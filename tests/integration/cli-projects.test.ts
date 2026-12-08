@@ -66,14 +66,24 @@ async function createBaseEnv(): Promise<FixtureEnv> {
   await mkdir(join(configDir, "profiles"), { recursive: true });
   await mkdir(xdgDataHome, { recursive: true });
 
+  const localAppData = join(root, "local-app-data");
+  await mkdir(localAppData, { recursive: true });
+
   return {
     root,
     homeDir,
     xdgDataHome,
     configDir,
     baseEnv: {
+      ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
+      ...(process.env.COMSPEC ? { COMSPEC: process.env.COMSPEC } : {}),
+      ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
+      ...(process.env.TEMP ? { TEMP: process.env.TEMP } : {}),
+      ...(process.env.TMP ? { TMP: process.env.TMP } : {}),
       PATH: process.env.PATH ?? "/usr/bin:/bin",
       HOME: homeDir,
+      USERPROFILE: homeDir,
+      LOCALAPPDATA: localAppData,
       XDG_DATA_HOME: xdgDataHome,
     },
   };
@@ -216,7 +226,7 @@ describe("cosplay run <alias> and resolution precedence", () => {
     const linkDir = join(env.homeDir, "dev", "allsight-link");
     await mkdir(actualProjectDir, { recursive: true });
     await mkdir(join(env.homeDir, "dev"), { recursive: true });
-    await symlink(actualProjectDir, linkDir);
+    await symlink(actualProjectDir, linkDir, process.platform === "win32" ? "junction" : "dir");
     const expectedRealPath = await realpath(actualProjectDir);
 
     await writeFile(

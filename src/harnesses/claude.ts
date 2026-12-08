@@ -11,9 +11,9 @@ import {
   symlink,
 } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
-import { homedir } from "node:os";
 import { delimiter, dirname, isAbsolute, join, resolve } from "node:path";
 import { atomicWriteFile } from "../config/atomic.ts";
+import { getEnvValue, resolveHomeDir } from "../config/platform.ts";
 import { isPathStrictlyInside } from "../skills/validate.ts";
 import type {
   AmbientSource,
@@ -221,12 +221,8 @@ function filterDefinedEnv(env: EnvMap): Record<string, string> {
   return clean;
 }
 
-function resolveHomeDir(env: EnvMap): string {
-  return env.HOME && env.HOME.trim().length > 0 ? env.HOME : homedir();
-}
-
 function resolveClaudeUserDir(env: EnvMap): string {
-  const configured = env.CLAUDE_CONFIG_DIR?.trim();
+  const configured = getEnvValue(env, "CLAUDE_CONFIG_DIR")?.trim();
   if (configured && configured.length > 0) {
     return configured;
   }
@@ -257,13 +253,13 @@ async function isExecutableFile(candidatePath: string): Promise<boolean> {
 }
 
 async function resolveClaudeBinary(env: EnvMap): Promise<string | null> {
-  const override = env.COSPLAY_CLAUDE_BIN?.trim();
+  const override = getEnvValue(env, "COSPLAY_CLAUDE_BIN")?.trim();
   if (override !== undefined && override.length > 0) {
     const candidate = isAbsolute(override) ? override : resolve(override);
     return (await isExecutableFile(candidate)) ? candidate : null;
   }
 
-  const pathValue = env.PATH ?? "";
+  const pathValue = getEnvValue(env, "PATH") ?? "";
   for (const dir of pathValue.split(delimiter)) {
     if (!dir) {
       continue;

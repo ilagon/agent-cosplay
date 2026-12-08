@@ -91,11 +91,20 @@ describe("cosplay inspect & doctor CLI", () => {
     await mkdir(projectDir, { recursive: true });
     await writeFile(join(projectDir, "AGENTS.md"), "# Native project instructions\n", "utf8");
 
+    const localAppData = join(root, "local-app-data");
+    await mkdir(localAppData, { recursive: true });
     const secretApiKey = "sk-ant-cli-e2e-secret-99887766";
     const secretToken = "ghp_cliE2eSecretToken1234567890";
     const env = {
+      ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
+      ...(process.env.COMSPEC ? { COMSPEC: process.env.COMSPEC } : {}),
+      ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
+      ...(process.env.TEMP ? { TEMP: process.env.TEMP } : {}),
+      ...(process.env.TMP ? { TMP: process.env.TMP } : {}),
       PATH: process.env.PATH ?? "/usr/bin:/bin",
       HOME: homeDir,
+      USERPROFILE: homeDir,
+      LOCALAPPDATA: localAppData,
       XDG_DATA_HOME: xdgDataHome,
       ANTHROPIC_API_KEY: secretApiKey,
       GITHUB_TOKEN: secretToken,
@@ -166,10 +175,19 @@ describe("cosplay inspect & doctor CLI", () => {
     await mkdir(homeDir, { recursive: true });
     await mkdir(xdgDataHome, { recursive: true });
 
+    const localAppData = join(root, "local-app-data");
+    await mkdir(localAppData, { recursive: true });
     const secretPass = "super-secret-doctor-password-555";
     const env = {
+      ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
+      ...(process.env.COMSPEC ? { COMSPEC: process.env.COMSPEC } : {}),
+      ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
+      ...(process.env.TEMP ? { TEMP: process.env.TEMP } : {}),
+      ...(process.env.TMP ? { TMP: process.env.TMP } : {}),
       PATH: process.env.PATH ?? "/usr/bin:/bin",
       HOME: homeDir,
+      USERPROFILE: homeDir,
+      LOCALAPPDATA: localAppData,
       XDG_DATA_HOME: xdgDataHome,
       DB_PASSWORD: secretPass,
       OPENAI_API_KEY: "sk-proj-doctor-cli-secret-123456",
@@ -257,9 +275,18 @@ describe("cosplay inspect & doctor CLI help and error handling", () => {
     await mkdir(xdgDataHome, { recursive: true });
     await mkdir(projectDir, { recursive: true });
 
+    const localAppData = join(root, "local-app-data");
+    await mkdir(localAppData, { recursive: true });
     const env = {
+      ...(process.env.SYSTEMROOT ? { SYSTEMROOT: process.env.SYSTEMROOT } : {}),
+      ...(process.env.COMSPEC ? { COMSPEC: process.env.COMSPEC } : {}),
+      ...(process.env.WINDIR ? { WINDIR: process.env.WINDIR } : {}),
+      ...(process.env.TEMP ? { TEMP: process.env.TEMP } : {}),
+      ...(process.env.TMP ? { TMP: process.env.TMP } : {}),
       PATH: process.env.PATH ?? "/usr/bin:/bin",
       HOME: homeDir,
+      USERPROFILE: homeDir,
+      LOCALAPPDATA: localAppData,
       XDG_DATA_HOME: xdgDataHome,
     };
 

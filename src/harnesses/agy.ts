@@ -11,9 +11,14 @@ import {
   writeFile,
 } from "node:fs/promises";
 import { constants as fsConstants } from "node:fs";
-import { homedir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
+import {
+  getEnvValue,
+  normalizePathForComparison,
+  pathsEqual,
+  resolveHomeDir,
+} from "../config/platform.ts";
 import type {
   AmbientSource,
   Capabilities,
@@ -167,10 +172,6 @@ function compareCodePoints(a: string, b: string): number {
   return a < b ? -1 : a > b ? 1 : 0;
 }
 
-function resolveHomeDir(env: EnvMap): string {
-  return env.HOME && env.HOME.trim().length > 0 ? env.HOME : homedir();
-}
-
 function filterDefinedEnv(env: EnvMap): Record<string, string> {
   const clean: Record<string, string> = {};
   for (const [key, value] of Object.entries(env)) {
@@ -195,7 +196,7 @@ async function isExecutableFile(candidatePath: string): Promise<boolean> {
 }
 
 async function findOnPath(commandName: string, env: EnvMap): Promise<string | null> {
-  const pathValue = env.PATH;
+  const pathValue = getEnvValue(env, "PATH");
   if (!pathValue) {
     return null;
   }
@@ -214,7 +215,7 @@ async function findOnPath(commandName: string, env: EnvMap): Promise<string | nu
 }
 
 async function resolveAgyExecutable(env: EnvMap): Promise<string | null> {
-  const override = env.COSPLAY_AGY_BIN?.trim();
+  const override = getEnvValue(env, "COSPLAY_AGY_BIN")?.trim();
   if (override && override.length > 0) {
     const resolved = override.includes("/") ? resolve(override) : await findOnPath(override, env);
     if (!resolved) {
@@ -488,7 +489,7 @@ async function findGitRoot(startDir: string): Promise<string | null> {
       return current;
     }
     const parent = dirname(current);
-    if (parent === current) {
+    if (pathsEqual(parent, current)) {
       return null;
     }
     current = parent;
@@ -509,11 +510,11 @@ async function discoverProjectSkillRoots(
     let current = startDir;
     while (true) {
       ancestorDirs.push(current);
-      if (current === gitRoot) {
+      if (pathsEqual(current, gitRoot)) {
         break;
       }
       const parent = dirname(current);
-      if (parent === current) {
+      if (pathsEqual(parent, current)) {
         break;
       }
       current = parent;
@@ -530,11 +531,12 @@ async function discoverProjectSkillRoots(
       const candidate = join(dir, relSubdir);
       const candidateReal = await resolveSafeRealPath(candidate);
       // Never misclassify ~/.agents/skills as a project skill root.
-      if (candidateReal === homeAgentsSkillsReal) {
+      if (pathsEqual(candidateReal, homeAgentsSkillsReal)) {
         continue;
       }
-      if (!seen.has(candidateReal)) {
-        seen.add(candidateReal);
+      const candidateKey = normalizePathForComparison(candidateReal);
+      if (!seen.has(candidateKey)) {
+        seen.add(candidateKey);
         skillRoots.push(candidate);
       }
     }
