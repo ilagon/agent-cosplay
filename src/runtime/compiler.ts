@@ -3,21 +3,27 @@ import {
   mkdtemp,
   readdir,
   readFile,
-  rename,
   rm,
   stat,
   writeFile,
 } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { join } from "node:path";
+import {
+  ensureDirectoryForPublish,
+  publishDirectoryAtomically,
+  type PublishDirectoryAtomicallyOptions,
+} from "../config/atomic.ts";
 import { ConfigError, type LoadedProfile } from "../config/load.ts";
 import { resolveCompiledEnvironmentDir, type CosplayPaths } from "../config/paths.ts";
 import type { CosplayConfig } from "../config/schemas.ts";
 import { computeSkillDirectoryDigest } from "../skills/digest.ts";
+import { isHardlinkedFileStat, materializeSkillEntries } from "../skills/materialize.ts";
 import type { ResolvedSkill, ResolvedSkillOrigin } from "../skills/resolve.ts";
-import { materializeSkillEntries } from "../skills/materialize.ts";
 import { isPathStrictlyInside } from "../skills/validate.ts";
 import { compareStrings } from "../util/compare.ts";
 import { sha256Buffer, sha256Text } from "../util/hash.ts";
+
+export { isHardlinkedFileStat };
 
 const COMPILER_FORMAT_VERSION = 1;
 
@@ -63,6 +69,7 @@ export interface CompileEnvironmentInput {
   readonly harnessId: string;
   readonly harnessVersion: string;
   readonly adapterVersion: string;
+  readonly publishOptions?: PublishDirectoryAtomicallyOptions;
 }
 
 export interface LoadedInstructionBlock {
@@ -117,7 +124,7 @@ function hashCanonical(value: unknown): string {
 }
 
 function escapeProvenanceAttr(value: string): string {
-  return value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("-->", "--\\>");
+  return value.replaceAll('"', '\\"').replaceAll("-->", "--\\>");
 }
 
 /** Reads and normalizes the common and profile instructions; shared with `inspect`. */
@@ -452,7 +459,7 @@ export async function compileEnvironment(
   }
 
   // Stage in tmpDir, verify all materialized skill digests, and publish atomically.
-  await mkdir(input.paths.tmpDir, { recursive: true });
+  await ensureDirectoryForPublish(input.paths.tmpDir, input.publishOptions);
   const stageDir = await mkdtemp(join(input.paths.tmpDir, "env-compile-"));
 
   try {
@@ -486,26 +493,19 @@ export async function compileEnvironment(
       "utf8",
     );
 
-    await mkdir(dirname(environmentDir), { recursive: true });
-
-    try {
-      await rename(stageDir, environmentDir);
-      return buildResult(false);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "EEXIST" || code === "ENOTEMPTY" || code === "EISDIR") {
-        // Another concurrent launch published the same content-addressed environment.
-        await rm(stageDir, { recursive: true, force: true }).catch(() => {});
-        await verifyPublishedEnvironment(
+    const outcome = await publishDirectoryAtomically(
+      stageDir,
+      environmentDir,
+      () =>
+        verifyPublishedEnvironment(
           environmentDir,
           metadata,
           compiledInstructions,
           sortedSkills,
-        );
-        return buildResult(true);
-      }
-      throw err;
-    }
+        ),
+      input.publishOptions,
+    );
+    return buildResult(outcome === "reused");
   } catch (err) {
     await rm(stageDir, { recursive: true, force: true }).catch(() => {});
     throw err;

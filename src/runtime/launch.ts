@@ -4,8 +4,9 @@ import type { CosplayConfig } from "../config/schemas.ts";
 import type { HarnessAdapter, LaunchSpec } from "../harnesses/adapter.ts";
 import { getHarnessAdapter } from "../harnesses/registry.ts";
 import { resolveProfileSkills } from "../skills/resolve.ts";
-import type { EnvMap, SessionManifest, SessionStatus } from "../types.ts";
+import type { EnvMap, SessionManifest } from "../types.ts";
 import { compileEnvironment } from "./compiler.ts";
+import { runInteractiveProcess, type InteractiveProcessOutcome } from "./process.ts";
 import { resolveSessionInputs } from "./resolve.ts";
 import {
   allocateSessionPaths,
@@ -13,7 +14,6 @@ import {
   ensureSessionRuntimeDir,
   writeSessionManifest,
 } from "./session.ts";
-import { spawnWithSignalForwarding } from "../util/spawn.ts";
 
 export interface RunSessionOptions {
   readonly projectPath: string;
@@ -55,32 +55,11 @@ async function resolveLaunchInputs(
   };
 }
 
-interface ChildOutcome {
-  readonly exitCode: number;
-  readonly status: SessionStatus;
-  readonly signal?: string;
-}
-
-async function spawnAndWait(spec: LaunchSpec): Promise<ChildOutcome> {
-  const result = await spawnWithSignalForwarding([spec.executable, ...spec.args], {
+async function spawnAndWait(spec: LaunchSpec): Promise<InteractiveProcessOutcome> {
+  return runInteractiveProcess(spec.executable, spec.args, {
     cwd: spec.cwd,
     env: spec.env,
   });
-
-  if (result.signal !== null) {
-    return { exitCode: result.code, status: "interrupted", signal: result.signal };
-  }
-
-  // If a signal was forwarded and the child caught it and exited cleanly (0),
-  // treat the session as completed rather than interrupted.
-  if (result.forwardedSignal !== null && result.code !== 0) {
-    return { exitCode: result.code, status: "interrupted", signal: result.forwardedSignal };
-  }
-
-  return {
-    exitCode: result.code,
-    status: result.code === 0 ? "completed" : "failed",
-  };
 }
 
 export async function runSession(options: RunSessionOptions): Promise<RunSessionResult> {
@@ -162,7 +141,7 @@ export async function runSession(options: RunSessionOptions): Promise<RunSession
   });
   await writeSessionManifest(session.manifestPath, initialManifest);
 
-  let outcome: ChildOutcome;
+  let outcome: InteractiveProcessOutcome;
   try {
     outcome = await spawnAndWait(spec);
   } catch (err) {

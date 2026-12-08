@@ -1,7 +1,9 @@
+import type { Stats } from "node:fs";
 import { lstat, readdir, readFile, readlink, realpath, stat } from "node:fs/promises";
-import { dirname, extname, isAbsolute, join, relative, resolve } from "node:path";
+import { dirname, extname, isAbsolute, join, posix, relative, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import { z } from "zod";
+import { isWindowsDrivePath, pathsEqual } from "../config/platform.ts";
 import { computeDigestForScannedEntries } from "./digest.ts";
 import { compareStrings } from "../util/compare.ts";
 
@@ -111,13 +113,18 @@ export type ScannedSkillEntry =
       readonly mode: number;
       readonly executable: boolean;
       readonly size: number;
-    }
-  | {
-      readonly kind: "symlink";
-      readonly relPath: string;
-      readonly absPath: string;
-      readonly linkTarget: string;
     };
+
+export interface ScanSkillEntriesOptions {
+  /**
+   * Skill-relative POSIX paths recorded as mode `120000` (symlink) in a Git tree.
+   * When Git checks out symlinks as plain text stubs (e.g., Windows `core.symlinks=false`),
+   * these entries are validated and dereferenced with the same rules as OS symlinks.
+   */
+  readonly gitSymlinkRelPaths?: ReadonlySet<string>;
+}
+
+const MAX_SYMLINK_HOPS = 40;
 
 export function isPathStrictlyInside(rootDir: string, candidatePath: string): boolean {
   const rel = relative(rootDir, candidatePath);
@@ -160,8 +167,173 @@ function validateEntrySegment(segment: string, entryPath: string): void {
   }
 }
 
+function isAbsoluteOrUnsafeLinkTarget(rawTarget: string): boolean {
+  return (
+    rawTarget.length === 0 ||
+    rawTarget.includes("\0") ||
+    isAbsolute(rawTarget) ||
+    rawTarget.startsWith("/") ||
+    rawTarget.startsWith("\\") ||
+    isWindowsDrivePath(rawTarget)
+  );
+}
+
+async function resolveAndDereferenceSymlinkEntry(
+  sourceRealRoot: string,
+  relPath: string,
+  entryPath: string,
+  initialStat: Stats,
+  gitSymlinkRelPaths?: ReadonlySet<string>,
+): Promise<Extract<ScannedSkillEntry, { kind: "file" }>> {
+  const visited = new Set<string>([relPath]);
+  let currentRel = relPath;
+  let currentAbs = entryPath;
+  let currentStat = initialStat;
+  let initialRawTarget: string | undefined;
+  let hops = 0;
+
+  while (true) {
+    const isOsLink = currentStat.isSymbolicLink();
+    const isGitStubLink =
+      !isOsLink && currentStat.isFile() && Boolean(gitSymlinkRelPaths?.has(currentRel));
+
+    if (!isOsLink && !isGitStubLink) {
+      break;
+    }
+
+    const rawTarget = isOsLink ? await readlink(currentAbs) : await readFile(currentAbs, "utf8");
+    if (initialRawTarget === undefined) {
+      initialRawTarget = rawTarget;
+    }
+
+    if (isAbsoluteOrUnsafeLinkTarget(rawTarget)) {
+      throw new SkillValidationError(
+        `Rejected unsafe or absolute symlink "${relPath}" -> "${rawTarget}"`,
+        entryPath,
+      );
+    }
+
+    // Normalize Windows backslash separators returned by readlink() before lexical containment checks.
+    const normalizedTarget = rawTarget.replaceAll("\\", "/");
+    if (!staysWithinRootLexically(currentRel, normalizedTarget)) {
+      throw new SkillValidationError(
+        `Rejected escaping symlink "${relPath}" -> "${rawTarget}"`,
+        entryPath,
+      );
+    }
+
+    const parentRel = posix.dirname(currentRel);
+    const nextRel = posix.normalize(
+      parentRel === "." ? normalizedTarget : `${parentRel}/${normalizedTarget}`,
+    );
+    if (
+      nextRel.length === 0 ||
+      nextRel === "." ||
+      nextRel === ".." ||
+      nextRel.startsWith("../") ||
+      nextRel.startsWith("/")
+    ) {
+      throw new SkillValidationError(
+        `Rejected escaping symlink "${relPath}" -> "${rawTarget}"`,
+        entryPath,
+      );
+    }
+
+    const lexicalResolved = resolve(sourceRealRoot, ...nextRel.split("/"));
+    if (!isPathStrictlyInside(sourceRealRoot, lexicalResolved)) {
+      throw new SkillValidationError(
+        `Rejected escaping symlink "${relPath}" -> "${rawTarget}"`,
+        entryPath,
+      );
+    }
+
+    let parentReal: string;
+    try {
+      parentReal = await realpath(dirname(lexicalResolved));
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new SkillValidationError(
+        `Rejected dangling or cyclic symlink "${relPath}" -> "${rawTarget}": ${detail}`,
+        entryPath,
+      );
+    }
+    if (!pathsEqual(parentReal, sourceRealRoot) && !isPathStrictlyInside(sourceRealRoot, parentReal)) {
+      throw new SkillValidationError(
+        `Rejected escaping symlink "${relPath}" -> "${rawTarget}"`,
+        entryPath,
+      );
+    }
+
+    let nextStat: Stats;
+    try {
+      nextStat = await lstat(lexicalResolved);
+    } catch (err) {
+      const detail = err instanceof Error ? err.message : String(err);
+      throw new SkillValidationError(
+        `Rejected dangling or cyclic symlink "${relPath}" -> "${rawTarget}": ${detail}`,
+        entryPath,
+      );
+    }
+
+    hops += 1;
+    const nextIsLink =
+      nextStat.isSymbolicLink() ||
+      (nextStat.isFile() && Boolean(gitSymlinkRelPaths?.has(nextRel)));
+
+    if (nextIsLink) {
+      if (visited.has(nextRel) || hops >= MAX_SYMLINK_HOPS) {
+        throw new SkillValidationError(
+          `Rejected dangling or cyclic symlink "${relPath}" -> "${initialRawTarget}": cycle or too many symlink hops`,
+          entryPath,
+        );
+      }
+      visited.add(nextRel);
+    }
+
+    currentRel = nextRel;
+    currentAbs = lexicalResolved;
+    currentStat = nextStat;
+  }
+
+  let targetReal: string;
+  try {
+    targetReal = await realpath(currentAbs);
+  } catch (err) {
+    const detail = err instanceof Error ? err.message : String(err);
+    throw new SkillValidationError(
+      `Rejected dangling or cyclic symlink "${relPath}" -> "${initialRawTarget ?? ""}": ${detail}`,
+      entryPath,
+    );
+  }
+
+  if (!isPathStrictlyInside(sourceRealRoot, targetReal)) {
+    throw new SkillValidationError(
+      `Rejected escaping symlink "${relPath}" -> "${initialRawTarget ?? ""}"`,
+      entryPath,
+    );
+  }
+
+  const targetStat = await stat(targetReal);
+  if (!targetStat.isFile()) {
+    throw new SkillValidationError(
+      `Rejected non-file symlink "${relPath}" -> "${initialRawTarget ?? ""}" (directory or special target)`,
+      entryPath,
+    );
+  }
+
+  return {
+    kind: "file",
+    relPath,
+    absPath: targetReal,
+    mode: targetStat.mode & 0o777,
+    executable: (targetStat.mode & 0o111) !== 0,
+    size: targetStat.size,
+  };
+}
+
 export async function scanSkillEntries(
   sourceDir: string,
+  options: ScanSkillEntriesOptions = {},
 ): Promise<{ readonly sourceRealRoot: string; readonly entries: readonly ScannedSkillEntry[] }> {
   if (sourceDir.trim().length === 0 || sourceDir.includes("\0")) {
     throw new SkillValidationError(`Invalid skill source path "${sourceDir}"`);
@@ -211,6 +383,19 @@ export async function scanSkillEntries(
       if (st.isDirectory()) {
         entries.push({ kind: "dir", relPath, absPath: entryPath });
         await walk(entryPath, relPath);
+      } else if (
+        st.isSymbolicLink() ||
+        (st.isFile() && Boolean(options.gitSymlinkRelPaths?.has(relPath)))
+      ) {
+        entries.push(
+          await resolveAndDereferenceSymlinkEntry(
+            sourceRealRoot,
+            relPath,
+            entryPath,
+            st,
+            options.gitSymlinkRelPaths,
+          ),
+        );
       } else if (st.isFile()) {
         entries.push({
           kind: "file",
@@ -219,71 +404,6 @@ export async function scanSkillEntries(
           mode: st.mode & 0o777,
           executable: (st.mode & 0o111) !== 0,
           size: st.size,
-        });
-      } else if (st.isSymbolicLink()) {
-        const linkTarget = await readlink(entryPath);
-        if (
-          linkTarget.length === 0 ||
-          linkTarget.includes("\0") ||
-          isAbsolute(linkTarget) ||
-          linkTarget.startsWith("/") ||
-          linkTarget.startsWith("\\")
-        ) {
-          throw new SkillValidationError(
-            `Rejected unsafe or absolute symlink "${relPath}" -> "${linkTarget}"`,
-            entryPath,
-          );
-        }
-
-        if (
-          linkTarget.includes("\\") ||
-          !staysWithinRootLexically(relPath, linkTarget)
-        ) {
-          throw new SkillValidationError(
-            `Rejected escaping symlink "${relPath}" -> "${linkTarget}"`,
-            entryPath,
-          );
-        }
-
-        const lexicalResolved = resolve(dirname(entryPath), linkTarget);
-        if (!isPathStrictlyInside(sourceRealRoot, lexicalResolved)) {
-          throw new SkillValidationError(
-            `Rejected escaping symlink "${relPath}" -> "${linkTarget}"`,
-            entryPath,
-          );
-        }
-
-        let targetReal: string;
-        try {
-          targetReal = await realpath(entryPath);
-        } catch (err) {
-          const detail = err instanceof Error ? err.message : String(err);
-          throw new SkillValidationError(
-            `Rejected dangling or cyclic symlink "${relPath}" -> "${linkTarget}": ${detail}`,
-            entryPath,
-          );
-        }
-
-        if (!isPathStrictlyInside(sourceRealRoot, targetReal)) {
-          throw new SkillValidationError(
-            `Rejected escaping symlink "${relPath}" -> "${linkTarget}"`,
-            entryPath,
-          );
-        }
-
-        const targetStat = await stat(targetReal);
-        if (!targetStat.isFile()) {
-          throw new SkillValidationError(
-            `Rejected non-file symlink "${relPath}" -> "${linkTarget}" (directory or special target)`,
-            entryPath,
-          );
-        }
-
-        entries.push({
-          kind: "symlink",
-          relPath,
-          absPath: entryPath,
-          linkTarget,
         });
       } else {
         throw new SkillValidationError(
@@ -331,8 +451,11 @@ export interface SkillDirectoryInspection {
   readonly revision: string;
 }
 
-export async function inspectSkillDirectory(sourceDir: string): Promise<SkillDirectoryInspection> {
-  const { sourceRealRoot, entries } = await scanSkillEntries(sourceDir);
+export async function inspectSkillDirectory(
+  sourceDir: string,
+  options: ScanSkillEntriesOptions = {},
+): Promise<SkillDirectoryInspection> {
+  const { sourceRealRoot, entries } = await scanSkillEntries(sourceDir, options);
 
   const skillMdEntry = entries.find((e) => e.relPath === "SKILL.md");
   if (!skillMdEntry || skillMdEntry.kind !== "file") {

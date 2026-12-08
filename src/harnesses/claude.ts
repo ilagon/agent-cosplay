@@ -1,6 +1,8 @@
 import { lstat, mkdir, readdir, readFile, stat } from "node:fs/promises";
-import { delimiter, isAbsolute, join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { atomicWriteFile } from "../config/atomic.ts";
+import { getEnvValue, resolveHomeDir } from "../config/platform.ts";
+import { resolveExecutable, runCapturedProcess } from "../runtime/process.ts";
 import { materializeSkillDirectory } from "../skills/materialize.ts";
 import { isPathStrictlyInside } from "../skills/validate.ts";
 import type {
@@ -15,8 +17,8 @@ import type {
 } from "./adapter.ts";
 import type { EnvMap, SessionManifest } from "../types.ts";
 import { compareStrings } from "../util/compare.ts";
-import { filterDefinedEnv, resolveHomeDir } from "../util/env.ts";
-import { findOnPath, isExecutableFile } from "../util/executable.ts";
+
+export const CLAUDE_VERIFIED_PLATFORMS: readonly NodeJS.Platform[] = ["darwin", "win32"];
 
 const RESERVED_LONG_FLAGS: ReadonlySet<string> = new Set([
   "--setting-sources",
@@ -198,9 +200,8 @@ async function loadAndValidateProfileSettings(configPath: string): Promise<{
   };
 }
 
-
 function resolveClaudeUserDir(env: EnvMap): string {
-  const configured = env.CLAUDE_CONFIG_DIR?.trim();
+  const configured = getEnvValue(env, "CLAUDE_CONFIG_DIR")?.trim();
   if (configured && configured.length > 0) {
     return configured;
   }
@@ -218,13 +219,11 @@ function parseDelimitedEnvPaths(raw: string | undefined): string[] {
 }
 
 async function resolveClaudeBinary(env: EnvMap): Promise<string | null> {
-  const override = env.COSPLAY_CLAUDE_BIN?.trim();
+  const override = getEnvValue(env, "COSPLAY_CLAUDE_BIN")?.trim();
   if (override !== undefined && override.length > 0) {
-    const candidate = isAbsolute(override) ? override : resolve(override);
-    return (await isExecutableFile(candidate)) ? candidate : null;
+    return resolveExecutable(override, { env });
   }
-
-  return findOnPath("claude", env);
+  return resolveExecutable("claude", { env });
 }
 
 function parseClaudeVersion(rawOutput: string): string | null {
@@ -465,17 +464,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     }
 
     try {
-      const proc = Bun.spawn([executable, "--version"], {
-        env: filterDefinedEnv(env),
-        stdin: "ignore",
-        stdout: "pipe",
-        stderr: "pipe",
-      });
-
-      const [stdout, exitCode] = await Promise.all([
-        new Response(proc.stdout).text(),
-        proc.exited,
-      ]);
+      const { stdout, exitCode } = await runCapturedProcess(executable, ["--version"], { env });
 
       if (exitCode !== 0) {
         return null;
@@ -502,6 +491,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
   ): Promise<Capabilities> {
     return {
       strictIsolation: true,
+      verifiedPlatforms: CLAUDE_VERIFIED_PLATFORMS,
       notes:
         "Strict isolation via --setting-sources project,local, compiled --plugin-dir, --append-system-prompt-file, and --settings (autoMemoryEnabled: false). Shared native auth; no $HOME or config mutation.",
     };
@@ -568,14 +558,14 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     });
 
     // 5. Env-injected plugin dirs (CLAUDE_CODE_PLUGIN_DIRS)
-    for (const pluginDir of parseDelimitedEnvPaths(env.CLAUDE_CODE_PLUGIN_DIRS)) {
+    for (const pluginDir of parseDelimitedEnvPaths(getEnvValue(env, "CLAUDE_CODE_PLUGIN_DIRS"))) {
       sources.push(
         await inspectEnvPluginSource(pluginDir, "CLAUDE_CODE_PLUGIN_DIRS", "env-plugin-dirs"),
       );
     }
 
     // 6. Orca hook plugin dir (ORCA_CLAUDE_HOOK_PLUGIN_DIR)
-    const orcaHookDir = env.ORCA_CLAUDE_HOOK_PLUGIN_DIR?.trim();
+    const orcaHookDir = getEnvValue(env, "ORCA_CLAUDE_HOOK_PLUGIN_DIR")?.trim();
     if (orcaHookDir && orcaHookDir.length > 0) {
       sources.push(
         await inspectEnvPluginSource(
@@ -801,7 +791,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     args.push("--settings", settingsPath);
 
     // Orca compatibility: pass verified hooks-only ORCA_CLAUDE_HOOK_PLUGIN_DIR when present on disk.
-    const orcaHookDir = context.env.ORCA_CLAUDE_HOOK_PLUGIN_DIR?.trim();
+    const orcaHookDir = getEnvValue(context.env, "ORCA_CLAUDE_HOOK_PLUGIN_DIR")?.trim();
     if (orcaHookDir && orcaHookDir.length > 0) {
       const orcaStat = await stat(orcaHookDir).catch(() => null);
       if (orcaStat?.isDirectory()) {

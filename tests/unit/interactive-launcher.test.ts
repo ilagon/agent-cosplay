@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { mkdir, readdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { runInteractiveLauncher, formatLaunchPreview } from "../../src/cli/interactive.ts";
 import type { PromptAdapter, PromptOption } from "../../src/cli/prompts.ts";
@@ -11,22 +10,21 @@ import { addProject } from "../../src/projects/registry.ts";
 import { runSession, type RunSessionOptions } from "../../src/runtime/launch.ts";
 import { enableSkill } from "../../src/skills/enable.ts";
 import { importLocalSkill } from "../../src/skills/import.ts";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  createExecutableShim,
+  makeTempDirWithCleanup,
+} from "../helpers/process.ts";
 
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-launcher-unit-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 const CANCEL = Symbol("cancel");
@@ -103,26 +101,25 @@ function createScriptedPrompts(steps: {
 }
 
 async function createClaudeShim(binDir: string): Promise<string> {
-  await mkdir(binDir, { recursive: true });
-  const shimPath = join(binDir, "claude");
-  const script = [
-    `#!${process.execPath}`,
-    'import { writeFileSync } from "node:fs";',
-    "const args = process.argv.slice(2);",
-    'if (args.length === 1 && args[0] === "--version") {',
-    '  process.stdout.write("2.1.337 (Claude Code)\\n");',
-    "  process.exit(0);",
-    "}",
-    "const recordPath = process.env.TEST_CLAUDE_RECORD;",
-    "if (recordPath) {",
-    "  writeFileSync(recordPath, JSON.stringify({ args, cwd: process.cwd() }, null, 2));",
-    "}",
-    "process.exit(0);",
-    "",
-  ].join("\n");
-  await writeFile(shimPath, script, "utf8");
-  await chmod(shimPath, 0o755);
-  return shimPath;
+  const shim = await createExecutableShim({
+    dir: binDir,
+    name: "claude",
+    scriptContent: [
+      'import { writeFileSync } from "node:fs";',
+      "const args = process.argv.slice(2);",
+      'if (args.length === 1 && args[0] === "--version") {',
+      '  process.stdout.write("2.1.337 (Claude Code)\\n");',
+      "  process.exit(0);",
+      "}",
+      "const recordPath = process.env.TEST_CLAUDE_RECORD;",
+      "if (recordPath) {",
+      "  writeFileSync(recordPath, JSON.stringify({ args, cwd: process.cwd() }, null, 2));",
+      "}",
+      "process.exit(0);",
+      "",
+    ].join("\n"),
+  });
+  return shim.executablePath;
 }
 
 async function setupFixture() {
@@ -146,12 +143,15 @@ async function setupFixture() {
   );
 
   const claudeBin = await createClaudeShim(binDir);
-  const env: Record<string, string> = {
-    PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
-    HOME: homeDir,
-    XDG_DATA_HOME: xdgDataHome,
-    COSPLAY_CLAUDE_BIN: claudeBin,
-  };
+  const env = buildIsolatedEnv(
+    {
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+      XDG_DATA_HOME: xdgDataHome,
+      COSPLAY_CLAUDE_BIN: claudeBin,
+    },
+    { prependPath: [binDir] },
+  );
 
   const paths = resolveCosplayPaths(env, homeDir);
   await initCosplayConfig(paths);
@@ -190,7 +190,7 @@ async function setupFixture() {
 
 function normalizeSessionPaths(args: readonly string[]): string[] {
   return args.map((arg) =>
-    arg.replace(/\/sessions\/[^/]+\/runtime\//, "/sessions/<session>/runtime/"),
+    arg.replace(/([\\/])sessions\1[^\\/]+\1runtime\1/g, "$1sessions$1<session>$1runtime$1"),
   );
 }
 
@@ -368,6 +368,7 @@ describe("interactive launcher", () => {
         installation: { id: "claude", executable: "/bin/claude", version: "2.1.337" },
         capabilities: { strictIsolation: true },
         isolationStatus: "supported",
+        platformVerification: null,
       },
       instructions: [],
       skills: [
@@ -428,6 +429,7 @@ describe("interactive launcher", () => {
           installation: { id: "claude", executable: "/bin/claude", version: "2.1.337" },
           capabilities: { strictIsolation: true },
           isolationStatus: "supported",
+          platformVerification: null,
         },
         instructions: [],
         skills: [],

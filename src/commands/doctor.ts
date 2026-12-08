@@ -1,5 +1,6 @@
 import type { Command } from "commander";
 import { redactText } from "../diagnostics/redaction.ts";
+import { formatPlatformUnverifiedSuffix } from "../harnesses/adapter.ts";
 import { runDoctor, type DoctorResult } from "../runtime/doctor.ts";
 
 export function formatDoctorHuman(result: DoctorResult): string {
@@ -45,9 +46,10 @@ export function formatDoctorHuman(result: DoctorResult): string {
     for (const h of result.harnesses) {
       const title = h.displayName !== h.id ? `${h.id} (${h.displayName})` : h.id;
       if (h.installed && h.installation) {
+        const unverifiedSuffix = formatPlatformUnverifiedSuffix(h.platformVerification);
         const notes = h.capabilities?.notes ? ` — ${h.capabilities.notes}` : "";
         lines.push(
-          `  - ${title}: v${h.installation.version} (${h.installation.executable}) | strict isolation: ${h.isolationStatus}${notes}`,
+          `  - ${title}: v${h.installation.version} (${h.installation.executable}) | strict isolation: ${h.isolationStatus}${unverifiedSuffix}${notes}`,
         );
         for (const src of h.ambientSources) {
           const entriesText =

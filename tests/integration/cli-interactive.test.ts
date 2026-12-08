@@ -1,43 +1,32 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, rm, stat } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { mkdir, stat } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  makeTempDirWithCleanup,
+  runCliSubprocess,
+} from "../helpers/process.ts";
 
-const CLI_ENTRY = resolve(import.meta.dir, "../../src/cli/index.ts");
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-launcher-int-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 async function runCli(
   args: string[],
   options: { cwd?: string; env?: Record<string, string | undefined>; stdin?: "ignore" | "pipe" } = {},
 ) {
-  const proc = Bun.spawn([process.execPath, CLI_ENTRY, ...args], {
+  return runCliSubprocess(args, {
     cwd: options.cwd,
     env: options.env,
-    stdin: options.stdin === "pipe" ? new TextEncoder().encode("") : "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
+    ...(options.stdin === "pipe" ? { stdin: "" } : {}),
   });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
 }
 
 describe("bare cosplay CLI in non-TTY and root options", () => {
@@ -48,11 +37,11 @@ describe("bare cosplay CLI in non-TTY and root options", () => {
     await mkdir(homeDir, { recursive: true });
     await mkdir(xdgDataHome, { recursive: true });
 
-    const env = {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    const env = buildIsolatedEnv({
       HOME: homeDir,
+      USERPROFILE: homeDir,
       XDG_DATA_HOME: xdgDataHome,
-    };
+    });
 
     const start = Date.now();
     const res = await runCli([], { env, stdin: "pipe" });

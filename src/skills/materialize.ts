@@ -1,5 +1,6 @@
-import { chmod, copyFile, lstat, mkdir, realpath, stat, symlink } from "node:fs/promises";
+import { chmod, copyFile, lstat, mkdir } from "node:fs/promises";
 import { dirname, resolve } from "node:path";
+import { isWindowsPlatform } from "../config/platform.ts";
 import {
   isPathStrictlyInside,
   scanSkillEntries,
@@ -7,25 +8,25 @@ import {
   SkillValidationError,
 } from "./validate.ts";
 
-export interface MaterializeOptions {
-  /**
-   * preserve: recreate each (already validated, in-tree, relative) symlink as a symlink.
-   * dereference: copy the symlink's target file instead, for harnesses that skip symlinks.
-   */
-  readonly symlinks?: "preserve" | "dereference";
+export function isHardlinkedFileStat(
+  srcStat: { readonly ino: number },
+  destStat: { readonly ino: number; readonly nlink: number },
+): boolean {
+  const sameInode = destStat.ino !== 0 && srcStat.ino !== 0 && destStat.ino === srcStat.ino;
+  return sameInode || destStat.nlink > 1;
 }
 
 /**
- * Copies scanned skill entries into `destDir` as independent files: normalized modes
- * (0755/0644), never hardlinked to the source, and never written outside `destDir`.
+ * Copies scanned skill entries into `destDir` as independent regular files: normalized
+ * POSIX modes (0755/0644 on non-Windows), never hardlinked to the source, never creating
+ * OS symlinks (validated in-tree symlinks are already dereferenced by `scanSkillEntries`),
+ * and never writing outside `destDir`.
  * Every registry, environment and harness copy of a skill goes through here.
  */
 export async function materializeSkillEntries(
   entries: readonly ScannedSkillEntry[],
   destDir: string,
-  options: MaterializeOptions = {},
 ): Promise<void> {
-  const symlinkMode = options.symlinks ?? "preserve";
   const destRoot = resolve(destDir);
   await mkdir(destRoot, { recursive: true });
 
@@ -44,22 +45,15 @@ export async function materializeSkillEntries(
     }
 
     await mkdir(dirname(destPath), { recursive: true });
-
-    if (entry.kind === "symlink" && symlinkMode === "preserve") {
-      await symlink(entry.linkTarget, destPath);
-      continue;
+    await copyFile(entry.absPath, destPath);
+    if (!isWindowsPlatform()) {
+      await chmod(destPath, entry.executable ? 0o755 : 0o644);
     }
 
-    const sourcePath = entry.kind === "file" ? entry.absPath : await realpath(entry.absPath);
-    const executable =
-      entry.kind === "file" ? entry.executable : ((await stat(sourcePath)).mode & 0o111) !== 0;
-    await copyFile(sourcePath, destPath);
-    await chmod(destPath, executable ? 0o755 : 0o644);
-
-    const [srcStat, destStat] = await Promise.all([lstat(sourcePath), lstat(destPath)]);
-    if (destStat.ino === srcStat.ino || destStat.nlink !== 1) {
+    const [srcStat, destStat] = await Promise.all([lstat(entry.absPath), lstat(destPath)]);
+    if (isHardlinkedFileStat(srcStat, destStat)) {
       throw new Error(
-        `Materialized file "${destPath}" appears hardlinked to "${sourcePath}"; aborting.`,
+        `Materialized file "${destPath}" appears hardlinked to "${entry.absPath}"; aborting.`,
       );
     }
   }
@@ -69,8 +63,7 @@ export async function materializeSkillEntries(
 export async function materializeSkillDirectory(
   sourceDir: string,
   destDir: string,
-  options: MaterializeOptions = {},
 ): Promise<void> {
   const { entries } = await scanSkillEntries(sourceDir);
-  await materializeSkillEntries(entries, destDir, options);
+  await materializeSkillEntries(entries, destDir);
 }

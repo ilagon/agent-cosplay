@@ -1,5 +1,6 @@
 import { join } from "node:path";
 import type { CosplayPaths } from "../config/paths.ts";
+import { shellQuoteForDisplay } from "../config/platform.ts";
 import { SkillRefSchema } from "../config/schemas.ts";
 import {
   getSkillPackageId,
@@ -77,23 +78,16 @@ function looksLikeGitSource(source: string): boolean {
   );
 }
 
-function shellQuoteIfNeeded(value: string): string {
-  if (/^[a-zA-Z0-9._/:@=-]+$/.test(value)) {
-    return value;
-  }
-  return `"${value.replaceAll("\\", "\\\\").replaceAll('"', '\\"')}"`;
-}
-
 function buildReinstallCommand(entry: SkillLockEntry): string {
   if (looksLikeGitSource(entry.source)) {
-    const parts = ["cosplay skill install", shellQuoteIfNeeded(entry.source)];
+    const parts = ["cosplay skill install", shellQuoteForDisplay(entry.source)];
     if (entry.subpath) {
-      parts.push("--subpath", shellQuoteIfNeeded(entry.subpath));
+      parts.push("--subpath", shellQuoteForDisplay(entry.subpath));
     }
     parts.push("--rev", entry.revision);
     return parts.join(" ");
   }
-  return `cosplay skill import ${shellQuoteIfNeeded(entry.source)}`;
+  return `cosplay skill import ${shellQuoteForDisplay(entry.source)}`;
 }
 
 function resolveRefAgainstLock(

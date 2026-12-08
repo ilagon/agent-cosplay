@@ -1,0 +1,21 @@
+# 03: Portable Skill digests, symlink materialization, and cross-OS Skill install/import/compile
+
+**What to build:** Ensure that installing, importing, locking, verifying, and compiling any Skill or Skill Package produces byte-identical `integrity` digests across Linux, macOS, and Windows without requiring Windows Developer Mode or administrator privileges, and that concurrent registry and compiled-environment publishes work reliably on Windows filesystems (per ADR-0003).
+
+**Blocked by:** 01 (Cross-platform paths, environment resolution, config portability, and redaction), 02 (Node-compatible process runner, PATHEXT resolution, Windows EDITOR, and signal handling)
+
+**Status:** done
+
+- [x] Skill directory SHA-256 `integrity` digests hash normalized POSIX relative paths, byte lengths, and raw file bytes without the OS-dependent POSIX executable bit, producing identical digests for the same Skill across Windows, Linux, and macOS.
+- [x] Copying and staging Skills still preserves `+x` permissions on POSIX and continues reporting executable-script install warnings across all OSes (using `scripts/` paths, script file extensions, `#!` shebangs, and Unix mode bits).
+- [x] Valid internal relative file symlinks inside Skills (handling both `/` and `\` target separators on Windows) are dereferenced into regular copied files during import/install so immutable registry revisions and compiled environments contain only regular files and directories with zero `fs.symlink()` calls, while absolute, escaping, dangling, cyclic, and directory/special symlinks are still rejected.
+- [x] `cosplay skill install` forces `-c core.autocrlf=false` so Git checkouts preserve repository line endings verbatim on Windows, disables Git hooks using an empty temporary hooks directory instead of `/dev/null`, and inspects Git tree mode `120000` entries so symlinks checked out as text stubs under `core.symlinks=false` on Windows are validated and materialized to their real target file bytes.
+- [x] `cosplay skill install` supports OS-native `file://` Git URLs on Windows, Linux, and macOS with existing traversal protections intact.
+- [x] `cosplay skill import --global` classifies Windows local paths (drive letters, backslashes, `~\`, UNC paths) in `~/.agents/.skill-lock.json` as local sources rather than invalid remote packages.
+- [x] Concurrent immutable registry revision and compiled environment publishes treat Windows `EPERM`/`EACCES` directory-rename conflicts identically to POSIX `EEXIST`/`ENOTEMPTY`/`EISDIR` (verifying target integrity before reusing), and hardlink verification guards against filesystems reporting `ino === 0`.
+- [x] User-facing remediation hints format Windows paths cleanly without POSIX-only backslash doubling.
+- [x] All Skill validation, digest, local import, global import, Git install, lockfile, Skill Package, and environment compiler unit and integration tests pass natively on Windows, Linux, and macOS.
+
+## Comments
+
+- **2026-12-08:** Removed OS-dependent `execFlag` and symlink hashing from `src/skills/digest.ts`; updated `src/skills/validate.ts` to normalize Windows `\` link targets, reject absolute/Windows-drive/escaping/dangling/cyclic/non-file symlinks (both OS and Git `120000` text stubs), and dereference valid internal relative file symlinks into regular files while keeping cross-platform executable-script warnings; removed all `fs.symlink()` calls from `src/skills/publish.ts` and `src/runtime/compiler.ts` (preserving POSIX `+x` bits and `ino === 0`-safe hardlink checks via `isHardlinkedFileStat`); added `ensureDirectoryForPublish` and `publishDirectoryAtomically` in `src/config/atomic.ts` for Windows `EPERM`/`EACCES` directory-rename conflict verification and transient retries; updated `src/skills/install.ts` (`-c core.autocrlf=false`, temp empty hooks directory, cross-OS `file://` URL parsing with traversal guards, `git ls-tree -r -z` mode `120000` inspection, and Windows `.git` cleanup) and `src/skills/import-global.ts` (Windows local path classification). Merged commit `4bddaf8` onto `ilagon/cross-platform` and verified with `bun x tsc --noEmit` (0 errors) and `bun test` across all 19 Ticket 01–03 unit & integration test files (208 pass, 0 fail, 1689 expect() calls across 19 files).

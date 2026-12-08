@@ -3,21 +3,23 @@ import { lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs
 import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import {
+  buildRedactedEnvSummary,
   REDACTED,
   redactArgs,
   redactEnv,
   redactText,
   redactValue,
 } from "../../src/diagnostics/redaction.ts";
-import type {
-  AmbientSource,
-  Capabilities,
-  Diagnostic,
-  DryRunValidationContext,
-  HarnessAdapter,
-  HarnessInstallation,
-  LaunchContext,
-  LaunchSpec,
+import {
+  resolvePlatformVerification,
+  type AmbientSource,
+  type Capabilities,
+  type Diagnostic,
+  type DryRunValidationContext,
+  type HarnessAdapter,
+  type HarnessInstallation,
+  type LaunchContext,
+  type LaunchSpec,
 } from "../../src/harnesses/adapter.ts";
 import {
   getHarnessAdapter,
@@ -25,6 +27,12 @@ import {
   listHarnessAdapters,
 } from "../../src/harnesses/registry.ts";
 import { resolveCosplayPaths } from "../../src/config/paths.ts";
+import { formatDoctorHuman } from "../../src/commands/doctor.ts";
+import { formatHarnessList, inspectHarnessAdapter } from "../../src/commands/harness.ts";
+import { formatInspectHuman } from "../../src/commands/inspect.ts";
+import { AntigravityAdapter } from "../../src/harnesses/agy.ts";
+import { ClaudeCodeAdapter } from "../../src/harnesses/claude.ts";
+import { FakeHarnessAdapter } from "../../src/harnesses/fake.ts";
 import { addProject } from "../../src/projects/registry.ts";
 import { runDoctor } from "../../src/runtime/doctor.ts";
 import { inspectSession } from "../../src/runtime/inspect.ts";
@@ -100,6 +108,72 @@ describe("secret and env redaction", () => {
 
     const envRedacted = redactEnv(env);
     expect(envRedacted.OPENAI_API_KEY).toBe(REDACTED);
+  });
+
+  test("buildRedactedEnvSummary includes Windows USERPROFILE, LOCALAPPDATA, and APPDATA keys", () => {
+    const summary = buildRedactedEnvSummary({
+      USERPROFILE: "C:\\Users\\Alice",
+      LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local",
+      APPDATA: "C:\\Users\\Alice\\AppData\\Roaming",
+      UserProfile: undefined,
+      UNRELATED_VAR: "ignored",
+      ANTHROPIC_API_KEY: "sk-ant-secret-99999999",
+    });
+
+    expect(summary.variables.USERPROFILE).toBe("C:\\Users\\Alice");
+    expect(summary.variables.LOCALAPPDATA).toBe("C:\\Users\\Alice\\AppData\\Local");
+    expect(summary.variables.APPDATA).toBe("C:\\Users\\Alice\\AppData\\Roaming");
+    expect(summary.variables.UNRELATED_VAR).toBeUndefined();
+    expect(summary.variables.ANTHROPIC_API_KEY).toBe(REDACTED);
+    expect(summary.redactedKeys).toContain("ANTHROPIC_API_KEY");
+
+    const mixedCase = buildRedactedEnvSummary({
+      UserProfile: "C:\\Users\\Bob",
+      LocalAppData: "C:\\Users\\Bob\\AppData\\Local",
+      AppData: "C:\\Users\\Bob\\AppData\\Roaming",
+    });
+    expect(mixedCase.variables.UserProfile).toBe("C:\\Users\\Bob");
+    expect(mixedCase.variables.LocalAppData).toBe("C:\\Users\\Bob\\AppData\\Local");
+    expect(mixedCase.variables.AppData).toBe("C:\\Users\\Bob\\AppData\\Roaming");
+  });
+
+  test("redaction protects Windows USERPROFILE, LOCALAPPDATA, APPDATA, TEMP, TMP, and drive roots from being treated as secrets", () => {
+    const env = {
+      UserProfile: "C:\\Users\\Alice",
+      LocalAppData: "C:\\Users\\Alice\\AppData\\Local",
+      AppData: "C:\\Users\\Alice\\AppData\\Roaming",
+      Temp: "C:\\Users\\Alice\\AppData\\Local\\Temp",
+      TMP: "C:\\Temp\\Work",
+      // Sensitive-named env vars pointing at standard directories or drive roots must NOT cause path redaction
+      AUTH_HOME: "C:\\Users\\Alice",
+      TOKEN_LOCAL_DIR: "C:\\Users\\Alice\\AppData\\Local",
+      SECRET_APPDATA: "C:\\Users\\Alice\\AppData\\Roaming",
+      CREDENTIAL_TEMP: "C:\\Users\\Alice\\AppData\\Local\\Temp",
+      PASS_TMP: "C:\\Temp\\Work",
+      SECRET_DRIVE: "C:\\",
+      TOKEN_DRIVE_SLASH: "D:/",
+      REAL_API_KEY: "real-secret-value-123456",
+    };
+
+    const text = [
+      "profile=C:\\Users\\Alice",
+      "local=C:\\Users\\Alice\\AppData\\Local",
+      "roaming=C:\\Users\\Alice\\AppData\\Roaming",
+      "temp=C:\\Users\\Alice\\AppData\\Local\\Temp",
+      "tmp=C:\\Temp\\Work",
+      "roots=C:\\ and D:/",
+      "leak=real-secret-value-123456",
+    ].join(" | ");
+
+    const redacted = redactText(text, env);
+    expect(redacted).toContain("profile=C:\\Users\\Alice");
+    expect(redacted).toContain("local=C:\\Users\\Alice\\AppData\\Local");
+    expect(redacted).toContain("roaming=C:\\Users\\Alice\\AppData\\Roaming");
+    expect(redacted).toContain("temp=C:\\Users\\Alice\\AppData\\Local\\Temp");
+    expect(redacted).toContain("tmp=C:\\Temp\\Work");
+    expect(redacted).toContain("roots=C:\\ and D:/");
+    expect(redacted).not.toContain("real-secret-value-123456");
+    expect(redacted).toContain(`leak=${REDACTED}`);
   });
 });
 
@@ -526,6 +600,48 @@ describe("runDoctor (config, lockfile/registry, harness, ambient, and isolation 
     expect(result.env.variables.OPENAI_API_KEY).toBe(REDACTED);
   });
 
+  test("matches locked registry paths case-insensitively on Windows without false unreferenced warnings", async () => {
+    const root = await makeTempDir();
+    const homeDir = join(root, "home");
+    const dataDir = join(root, "data-dir");
+    const skillSourcesDir = join(root, "skill-sources");
+
+    await mkdir(join(homeDir, ".cosplay", "profiles", "coding"), { recursive: true });
+    await mkdir(dataDir, { recursive: true });
+
+    const importEnv: EnvMap = {
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+      COSPLAY_DATA_DIR: dataDir,
+    };
+    const paths = resolveCosplayPaths(importEnv);
+    const skillSrc = await createSkillSource(skillSourcesDir, "tdd");
+    await importLocalSkill(skillSrc, paths);
+
+    await writeFile(
+      join(homeDir, ".cosplay", "cosplay.yaml"),
+      "schema_version: 1\ndefault_profile: coding\nskills: []\n",
+      "utf8",
+    );
+    await writeFile(
+      join(homeDir, ".cosplay", "profiles", "coding", "profile.yaml"),
+      "schema_version: 1\nname: coding\nskills:\n  - local/tdd\n",
+      "utf8",
+    );
+
+    const flippedDataDir =
+      process.platform === "win32" && /^[A-Z]:/.test(dataDir)
+        ? `${dataDir[0]!.toLowerCase()}${dataDir.slice(1)}`
+        : dataDir;
+
+    const result = await runDoctor({
+      env: { HOME: homeDir, USERPROFILE: homeDir, COSPLAY_DATA_DIR: flippedDataDir },
+      adapters: [],
+    });
+    expect(result.ok).toBe(true);
+    expect(result.skills.unreferencedRegistryPaths).toEqual([]);
+  });
+
   test("exits nonzero on invalid config, corrupted lockfile/registry digest mismatch, and missing referenced skill", async () => {
     const root = await makeTempDir();
     const homeDir = join(root, "home");
@@ -865,5 +981,228 @@ describe("additional inspect & doctor edge cases", () => {
     expect(codes.has("DEFAULT_HARNESS_UNKNOWN")).toBe(true);
     expect(codes.has("PROJECTS_CONFIG_INVALID")).toBe(true);
     expect(codes.has("LOCKFILE_INVALID")).toBe(true);
+  });
+});
+
+describe("per-OS empirical verification status and unverified-OS warnings", () => {
+  test("claude and agy adapters report macOS and Windows verified (Linux unverified) while fake is verified on all OSes", async () => {
+    const claude = new ClaudeCodeAdapter();
+    const agy = new AntigravityAdapter();
+    const fake = new FakeHarnessAdapter();
+
+    const claudeCaps = await claude.capabilities({
+      id: "claude",
+      executable: "/bin/claude",
+      version: "2.1.337",
+    });
+    const agyCaps = await agy.capabilities({
+      id: "agy",
+      executable: "/bin/agy",
+      version: "1.5.25",
+    });
+    const fakeCaps = await fake.capabilities({
+      id: "fake",
+      executable: process.execPath,
+      version: "0.1.0",
+    });
+
+    const expectedCurrentVerified =
+      process.platform === "darwin" || process.platform === "win32";
+
+    expect(claudeCaps.strictIsolation).toBe(true);
+    expect(claudeCaps.verifiedPlatforms).toEqual(["darwin", "win32"]);
+    expect(resolvePlatformVerification("claude", claudeCaps)?.platform).toBe(process.platform);
+    expect(resolvePlatformVerification("claude", claudeCaps)?.status).toBe(
+      expectedCurrentVerified ? "verified" : "unverified",
+    );
+    expect(resolvePlatformVerification("claude", claudeCaps, "darwin")?.status).toBe("verified");
+    expect(resolvePlatformVerification("claude", claudeCaps, "win32")?.status).toBe("verified");
+    expect(resolvePlatformVerification("claude", claudeCaps, "linux")?.status).toBe("unverified");
+    expect(resolvePlatformVerification("claude", claudeCaps, "linux")?.warning).toContain(
+      "unverified on Linux",
+    );
+
+    expect(agyCaps.strictIsolation).toBe(true);
+    expect(agyCaps.verifiedPlatforms).toEqual(["darwin", "win32"]);
+    expect(resolvePlatformVerification("agy", agyCaps)?.platform).toBe(process.platform);
+    expect(resolvePlatformVerification("agy", agyCaps)?.status).toBe(
+      expectedCurrentVerified ? "verified" : "unverified",
+    );
+    expect(resolvePlatformVerification("agy", agyCaps, "darwin")?.status).toBe("verified");
+    expect(resolvePlatformVerification("agy", agyCaps, "win32")?.status).toBe("verified");
+    expect(resolvePlatformVerification("agy", agyCaps, "linux")?.status).toBe("unverified");
+    expect(resolvePlatformVerification("agy", agyCaps, "linux")?.warning).toContain(
+      "unverified on Linux",
+    );
+
+    expect(fakeCaps.strictIsolation).toBe(true);
+    expect(fakeCaps.verifiedPlatforms).toContain("darwin");
+    expect(fakeCaps.verifiedPlatforms).toContain("linux");
+    expect(fakeCaps.verifiedPlatforms).toContain("win32");
+    expect(resolvePlatformVerification("fake", fakeCaps)?.status).toBe("verified");
+  });
+
+  test("harness list, inspect, and doctor emit unverified on <os> warnings on unverified OSes without blocking launch, and stay quiet on verified OSes", async () => {
+    const root = await makeTempDir();
+    const homeDir = join(root, "home");
+    const dataDir = join(root, "data");
+    const projectDir = join(root, "proj");
+
+    await mkdir(join(homeDir, ".cosplay", "profiles", "coding"), { recursive: true });
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(projectDir, { recursive: true });
+
+    await writeFile(
+      join(homeDir, ".cosplay", "cosplay.yaml"),
+      "schema_version: 1\ndefault_profile: coding\ndefault_harness: claude\nskills: []\n",
+      "utf8",
+    );
+    await writeFile(
+      join(homeDir, ".cosplay", "profiles", "coding", "profile.yaml"),
+      "schema_version: 1\nname: coding\nskills: []\n",
+      "utf8",
+    );
+
+    const env: EnvMap = {
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+      COSPLAY_DATA_DIR: dataDir,
+    };
+
+    const macOnlyAdapter = makeStubAdapter({
+      id: "claude",
+      displayName: "Claude Code",
+      capabilities: {
+        strictIsolation: true,
+        verifiedPlatforms: ["darwin"],
+        notes: "Strict isolation via --setting-sources project,local.",
+      },
+    });
+
+    // 1. harness list: verified on darwin, unverified on linux & win32
+    const listedDarwin = await inspectHarnessAdapter(macOnlyAdapter, env, { platform: "darwin" });
+    expect(listedDarwin.platformVerification?.status).toBe("verified");
+    expect(listedDarwin.warning).toBeNull();
+    expect(formatHarnessList([listedDarwin])).not.toContain("unverified on");
+
+    const listedLinux = await inspectHarnessAdapter(macOnlyAdapter, env, { platform: "linux" });
+    expect(listedLinux.platformVerification?.status).toBe("unverified");
+    expect(listedLinux.platformVerification?.platform).toBe("linux");
+    expect(listedLinux.warning).toContain("unverified on Linux");
+    expect(formatHarnessList([listedLinux])).toContain("unverified on Linux");
+
+    const listedWin = await inspectHarnessAdapter(macOnlyAdapter, env, { platform: "win32" });
+    expect(listedWin.platformVerification?.status).toBe("unverified");
+    expect(listedWin.platformVerification?.platform).toBe("win32");
+    expect(listedWin.warning).toContain("unverified on Windows");
+    expect(formatHarnessList([listedWin])).toContain("unverified on Windows");
+
+    // 2. inspect: verified on darwin, warning-only (readyToLaunch=true) on linux & win32
+    const inspectDarwin = await inspectSession({
+      projectPath: projectDir,
+      env,
+      platform: "darwin",
+      getAdapter: () => macOnlyAdapter,
+    });
+    expect(inspectDarwin.readyToLaunch).toBe(true);
+    expect(inspectDarwin.harness.isolationStatus).toBe("supported");
+    expect(inspectDarwin.harness.platformVerification?.status).toBe("verified");
+    expect(
+      inspectDarwin.diagnostics.some((d) => d.code === "HARNESS_PLATFORM_UNVERIFIED"),
+    ).toBe(false);
+    expect(formatInspectHuman(inspectDarwin)).not.toContain("unverified on");
+
+    for (const [platform, label] of [
+      ["linux", "Linux"],
+      ["win32", "Windows"],
+    ] as const) {
+      const inspectUnverified = await inspectSession({
+        projectPath: projectDir,
+        env,
+        platform,
+        getAdapter: () => macOnlyAdapter,
+      });
+      expect(inspectUnverified.readyToLaunch).toBe(true);
+      expect(inspectUnverified.harness.isolationStatus).toBe("supported");
+      expect(inspectUnverified.harness.platformVerification?.status).toBe("unverified");
+      expect(inspectUnverified.harness.platformVerification?.platform).toBe(platform);
+      const warnDiag = inspectUnverified.diagnostics.find(
+        (d) => d.code === "HARNESS_PLATFORM_UNVERIFIED",
+      );
+      expect(warnDiag?.severity).toBe("warning");
+      expect(warnDiag?.message).toContain(`unverified on ${label}`);
+      const human = formatInspectHuman(inspectUnverified);
+      expect(human).toContain(`unverified on ${label}`);
+      expect(human).toContain("Status: ready to launch");
+    }
+
+    // 3. inspect on unverified OS STILL fails closed on blocking ambient sources
+    const blockingAdapter = makeStubAdapter({
+      id: "claude",
+      displayName: "Claude Code",
+      capabilities: { strictIsolation: true, verifiedPlatforms: ["darwin"] },
+      ambientSources: [
+        {
+          category: "orca-hook-plugin",
+          path: join(root, "leaky"),
+          status: "blocking",
+          detail: "Plugin contains skills/",
+        },
+      ],
+    });
+    const inspectBlocked = await inspectSession({
+      projectPath: projectDir,
+      env,
+      platform: "linux",
+      getAdapter: () => blockingAdapter,
+    });
+    expect(inspectBlocked.readyToLaunch).toBe(false);
+    expect(
+      inspectBlocked.diagnostics.some(
+        (d) => d.code === "HARNESS_PLATFORM_UNVERIFIED" && d.severity === "warning",
+      ),
+    ).toBe(true);
+    expect(
+      inspectBlocked.diagnostics.some(
+        (d) => d.code === "AMBIENT_SOURCE_BLOCKING" && d.severity === "error",
+      ),
+    ).toBe(true);
+
+    // 4. doctor: verified on darwin (0 platform warnings), warning-only (ok=true, exitCode=0) on linux & win32
+    const doctorDarwin = await runDoctor({
+      env,
+      adapters: [macOnlyAdapter],
+      platform: "darwin",
+    });
+    expect(doctorDarwin.ok).toBe(true);
+    expect(doctorDarwin.exitCode).toBe(0);
+    expect(doctorDarwin.harnesses[0]?.platformVerification?.status).toBe("verified");
+    expect(
+      doctorDarwin.diagnostics.some((d) => d.code === "HARNESS_PLATFORM_UNVERIFIED"),
+    ).toBe(false);
+    expect(formatDoctorHuman(doctorDarwin)).not.toContain("unverified on");
+
+    for (const [platform, label] of [
+      ["linux", "Linux"],
+      ["win32", "Windows"],
+    ] as const) {
+      const doctorUnverified = await runDoctor({
+        env,
+        adapters: [macOnlyAdapter],
+        platform,
+      });
+      expect(doctorUnverified.ok).toBe(true);
+      expect(doctorUnverified.exitCode).toBe(0);
+      expect(doctorUnverified.harnesses[0]?.platformVerification?.status).toBe("unverified");
+      const warnDiag = doctorUnverified.diagnostics.find(
+        (d) => d.code === "HARNESS_PLATFORM_UNVERIFIED",
+      );
+      expect(warnDiag?.severity).toBe("warning");
+      expect(warnDiag?.scope).toBe("harnesses");
+      expect(warnDiag?.subject).toBe("claude");
+      expect(warnDiag?.message).toContain(`unverified on ${label}`);
+      const human = formatDoctorHuman(doctorUnverified);
+      expect(human).toContain(`unverified on ${label}`);
+    }
   });
 });

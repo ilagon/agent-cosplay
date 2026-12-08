@@ -2,18 +2,22 @@ import { readdir, readFile, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
 import { ConfigError, loadCosplayConfig, loadProfile, type LoadedProfile } from "../config/load.ts";
 import { resolveCosplayPaths, resolveRelativeToFile, type CosplayPaths } from "../config/paths.ts";
+import { normalizePathForComparison, pathsEqual } from "../config/platform.ts";
 import { ProfileNameSchema, SkillRefSchema, type CosplayConfig } from "../config/schemas.ts";
 import {
   buildRedactedEnvSummary,
   redactValue,
   type RedactedEnvSummary,
 } from "../diagnostics/redaction.ts";
-import type {
-  AmbientSource,
-  Capabilities,
-  Diagnostic,
-  HarnessAdapter,
-  HarnessInstallation,
+import {
+  buildPlatformUnverifiedDiagnostic,
+  resolvePlatformVerification,
+  type AmbientSource,
+  type Capabilities,
+  type Diagnostic,
+  type HarnessAdapter,
+  type HarnessInstallation,
+  type PlatformVerification,
 } from "../harnesses/adapter.ts";
 import { getSupportedHarnessIds, listHarnessAdapters } from "../harnesses/registry.ts";
 import { loadProjectsConfig, type ProjectsConfig } from "../projects/registry.ts";
@@ -73,6 +77,7 @@ export interface DoctorHarnessCheck {
   readonly installation: HarnessInstallation | null;
   readonly capabilities: Capabilities | null;
   readonly isolationStatus: IsolationStatus;
+  readonly platformVerification: PlatformVerification | null;
   readonly ambientSources: readonly AmbientSource[];
 }
 
@@ -114,6 +119,7 @@ export interface DoctorResult {
 
 export interface RunDoctorOptions {
   readonly env?: EnvMap;
+  readonly platform?: NodeJS.Platform;
   readonly adapters?: readonly HarnessAdapter[];
   readonly includeFake?: boolean;
 }
@@ -228,7 +234,7 @@ async function findUnreferencedRegistryPaths(
 
   async function walk(dir: string): Promise<void> {
     const absDir = resolve(dir);
-    if (lockedRegistryPaths.has(absDir)) {
+    if (lockedRegistryPaths.has(normalizePathForComparison(absDir))) {
       return;
     }
 
@@ -236,7 +242,7 @@ async function findUnreferencedRegistryPaths(
     entries.sort((a, b) => compareStrings(a.name, b.name));
 
     const hasSkillMd = entries.some((e) => e.name === "SKILL.md");
-    if (hasSkillMd && absDir !== root) {
+    if (hasSkillMd && !pathsEqual(absDir, root)) {
       unreferenced.push(absDir);
       return;
     }
@@ -245,7 +251,7 @@ async function findUnreferencedRegistryPaths(
     const files = entries.filter((e) => !e.isDirectory() && !e.name.startsWith("."));
 
     if (subdirs.length === 0) {
-      if (absDir !== root && (files.length > 0 || entries.length === 0)) {
+      if (!pathsEqual(absDir, root) && (files.length > 0 || entries.length === 0)) {
         unreferenced.push(absDir);
       }
       return;
@@ -334,6 +340,7 @@ function checkSkillReferencesAgainstLock(
 
 export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorResult> {
   const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
   const paths = resolveCosplayPaths(env);
   const adapters =
     options.adapters ?? listHarnessAdapters({ includeFake: options.includeFake ?? false });
@@ -607,7 +614,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       const entry = lock.skills[id]!;
       const { check, diagnostic } = await verifyLockedSkill(id, entry, paths);
       lockedChecks.push(check);
-      lockedRegistryPaths.add(resolve(check.registryPath));
+      lockedRegistryPaths.add(normalizePathForComparison(resolve(check.registryPath)));
       if (diagnostic) {
         diagnostics.push(diagnostic);
       }
@@ -796,6 +803,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       }
 
       const isolationStatus = classifyIsolationStatus(installation, capabilities);
+      const platformVerification = resolvePlatformVerification(adapter.id, capabilities, platform);
       if (isolationStatus === "unsupported" || isolationStatus === "unverified") {
         const isDefault = configuredDefaultHarnesses.has(adapter.id);
         const notesSuffix = capabilities?.notes ? `: ${capabilities.notes}` : "";
@@ -811,6 +819,12 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
           remediation: isDefault
             ? `Configured as a default harness, but strict launches will be blocked. Switch default_harness to a verified harness.`
             : `Strict launches are blocked for "${adapter.id}". See docs/harness-compatibility.md.`,
+        });
+      } else if (platformVerification?.status === "unverified") {
+        diagnostics.push({
+          scope: "harnesses",
+          subject: adapter.id,
+          ...buildPlatformUnverifiedDiagnostic(adapter.id, platformVerification),
         });
       }
 
@@ -861,6 +875,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
         installation,
         capabilities,
         isolationStatus,
+        platformVerification,
         ambientSources,
       });
     } else {
@@ -883,6 +898,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
         installation: null,
         capabilities: null,
         isolationStatus: "unavailable",
+        platformVerification: null,
         ambientSources: [],
       });
     }

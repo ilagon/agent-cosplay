@@ -4,12 +4,16 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { loadCosplayConfig, loadProfile } from "../../src/config/load.ts";
 import { resolveCosplayPaths, type CosplayPaths } from "../../src/config/paths.ts";
-import { compileEnvironment } from "../../src/runtime/compiler.ts";
+import { compileEnvironment, isHardlinkedFileStat } from "../../src/runtime/compiler.ts";
 import { computeSkillDirectoryDigest } from "../../src/skills/digest.ts";
 import { disableSkill, enableSkill } from "../../src/skills/enable.ts";
 import { importLocalSkill } from "../../src/skills/import.ts";
 import { loadSkillsLock, saveSkillsLockAtomic, type SkillsLock } from "../../src/skills/lockfile.ts";
+import { publishImmutableRevision } from "../../src/skills/publish.ts";
 import { resolveProfileSkills, SkillResolutionError } from "../../src/skills/resolve.ts";
+import { inspectSkillDirectory } from "../../src/skills/validate.ts";
+
+const IS_WINDOWS = process.platform === "win32";
 
 const tempDirs: string[] = [];
 
@@ -394,6 +398,36 @@ describe("resolveProfileSkills (launch-time resolver)", () => {
     expect((entryErr as SkillResolutionError).code).toBe("INVALID_SKILL_ENTRY");
     expect((entryErr as SkillResolutionError).message).toContain("SKILL.md");
     expect((entryErr as SkillResolutionError).message).toContain("cosplay skill import");
+
+    // 4. Windows local path remediation hint does not double backslashes
+    const winSource = "C:\\Users\\alice\\My Skills\\alpha";
+    const winLock = await loadSkillsLock(paths.skillsLockFile);
+    await saveSkillsLockAtomic(paths.skillsLockFile, {
+      schema_version: 1,
+      skills: {
+        ...winLock.skills,
+        "local/win-missing": {
+          source: winSource,
+          revision: "3".repeat(64),
+          integrity: `sha256:${"3".repeat(64)}`,
+        },
+      },
+    });
+    let winErr: unknown;
+    try {
+      await resolveProfileSkills({
+        profileName: "coding",
+        profileSkills: ["local/win-missing"],
+        paths,
+      });
+    } catch (err) {
+      winErr = err;
+    }
+    expect(winErr).toBeInstanceOf(SkillResolutionError);
+    if (IS_WINDOWS) {
+      expect((winErr as SkillResolutionError).remediation).toContain(`cosplay skill import "${winSource}"`);
+      expect((winErr as SkillResolutionError).remediation).not.toContain("\\\\");
+    }
   });
 });
 
@@ -454,12 +488,16 @@ describe("compileEnvironment (content-addressed immutable environment compiler)"
 
     const regSkillMdStat = await lstat(join(imp.registryPath, "SKILL.md"));
     const matSkillMdStat = await lstat(join(matSkill.path, "SKILL.md"));
-    expect(matSkillMdStat.ino).not.toBe(regSkillMdStat.ino);
+    if (matSkillMdStat.ino !== 0 && regSkillMdStat.ino !== 0) {
+      expect(matSkillMdStat.ino).not.toBe(regSkillMdStat.ino);
+    }
     expect(matSkillMdStat.nlink).toBe(1);
     expect(regSkillMdStat.nlink).toBe(1);
 
     const matScriptStat = await lstat(join(matSkill.path, "scripts", "run.sh"));
-    expect(matScriptStat.mode & 0o111).not.toBe(0);
+    if (!IS_WINDOWS) {
+      expect(matScriptStat.mode & 0o111).not.toBe(0);
+    }
 
     // Second compile with identical inputs is a verified cache hit
     const compiledAgain = await compileEnvironment({
@@ -638,5 +676,142 @@ describe("compileEnvironment (content-addressed immutable environment compiler)"
         adapterVersion: "0.1.0",
       }),
     ).rejects.toThrow(/integrity|corrupt/i);
+  });
+
+  test("hardlink verification guards against filesystems reporting ino === 0 while still catching nlink > 1 or matching non-zero inodes", () => {
+    expect(isHardlinkedFileStat({ ino: 0 }, { ino: 0, nlink: 1 })).toBe(false);
+    expect(isHardlinkedFileStat({ ino: 0 }, { ino: 0, nlink: 2 })).toBe(true);
+    expect(isHardlinkedFileStat({ ino: 12345 }, { ino: 12345, nlink: 1 })).toBe(true);
+    expect(isHardlinkedFileStat({ ino: 12345 }, { ino: 67890, nlink: 1 })).toBe(false);
+    expect(isHardlinkedFileStat({ ino: 12345 }, { ino: 67890, nlink: 2 })).toBe(true);
+  });
+
+  test("publishImmutableRevision handles Windows EPERM/EACCES directory-rename conflicts (verifying target integrity) and transient lock retries", async () => {
+    const { root, paths } = await makeEnv();
+    const alphaSrc = await createSkillSource(root, "alpha");
+    const inspection = await inspectSkillDirectory(alphaSrc);
+    const revDir = join(paths.registryDir, "local", "alpha", inspection.revision);
+
+    // 1. Concurrent publish wins right before rename -> Windows throws EPERM/EACCES -> verifies integrity & reuses cleanly
+    for (const conflictCode of ["EPERM", "EACCES"] as const) {
+      const targetDir = join(paths.registryDir, "local", `alpha-${conflictCode}`, inspection.revision);
+      await publishImmutableRevision(
+        inspection.entries,
+        inspection.integrity,
+        targetDir,
+        paths.tmpDir,
+        "test-stage-",
+        {
+          platform: "win32",
+          renameFn: async (_stage, dest) => {
+            // Simulate concurrent winner already moving a valid copy into dest before throwing EPERM/EACCES
+            await publishImmutableRevision(inspection.entries, inspection.integrity, dest, paths.tmpDir);
+            const err = new Error(`simulated ${conflictCode}`) as NodeJS.ErrnoException;
+            err.code = conflictCode;
+            throw err;
+          },
+          sleepFn: async () => {},
+        },
+      );
+      expect(await computeSkillDirectoryDigest(targetDir)).toBe(inspection.integrity);
+    }
+
+    // 2. Concurrent target is corrupted when EPERM occurs -> MUST reject (fail closed)
+    const corruptTarget = join(paths.registryDir, "local", "alpha-corrupt", inspection.revision);
+    await expect(
+      publishImmutableRevision(
+        inspection.entries,
+        inspection.integrity,
+        corruptTarget,
+        paths.tmpDir,
+        "test-stage-",
+        {
+          platform: "win32",
+          renameFn: async (_stage, dest) => {
+            await mkdir(dest, { recursive: true });
+            await writeFile(join(dest, "SKILL.md"), "---\nname: alpha\ndescription: bad\n---\ncorrupt\n");
+            const err = new Error("simulated EPERM") as NodeJS.ErrnoException;
+            err.code = "EPERM";
+            throw err;
+          },
+          sleepFn: async () => {},
+        },
+      ),
+    ).rejects.toThrow(/integrity|mismatch|EPERM/i);
+
+    // 3. Transient EPERM when target does NOT exist yet retries and succeeds
+    let attempts = 0;
+    const { rename } = await import("node:fs/promises");
+    await publishImmutableRevision(
+      inspection.entries,
+      inspection.integrity,
+      revDir,
+      paths.tmpDir,
+      "test-stage-",
+      {
+        platform: "win32",
+        renameFn: async (src, dest) => {
+          attempts += 1;
+          if (attempts < 2) {
+            const err = new Error("transient EPERM") as NodeJS.ErrnoException;
+            err.code = "EPERM";
+            throw err;
+          }
+          await rename(src, dest);
+        },
+        sleepFn: async () => {},
+      },
+    );
+    expect(attempts).toBe(2);
+    expect(await computeSkillDirectoryDigest(revDir)).toBe(inspection.integrity);
+    expect(await readdir(paths.tmpDir)).toEqual([]);
+  });
+
+  test("compileEnvironment handles Windows EPERM/EACCES directory-rename conflict by verifying existing environment before reusing", async () => {
+    const { root, paths } = await makeEnv();
+    await writeProfile(paths, "coding", { skills: ["local/alpha"] });
+    const alphaSrc = await createSkillSource(root, "alpha");
+    await importLocalSkill(alphaSrc, paths);
+
+    const cosplayConfig = await loadCosplayConfig(paths.cosplayFile);
+    const profile = await loadProfile("coding", paths);
+    const skills = await resolveProfileSkills({
+      profileName: profile.name,
+      profileSkills: profile.skills,
+      globalSkills: cosplayConfig.skills,
+      paths,
+    });
+
+    const compiled = await compileEnvironment({
+      paths,
+      cosplayConfig,
+      profile,
+      skills,
+      harnessId: "fake",
+      harnessVersion: "0.1.0",
+      adapterVersion: "0.1.0",
+      publishOptions: {
+        platform: "win32",
+        renameFn: async (_stage, dest) => {
+          // Simulate a concurrent winner publishing the exact same environment right before rename fails with EACCES
+          await compileEnvironment({
+            paths,
+            cosplayConfig,
+            profile,
+            skills,
+            harnessId: "fake",
+            harnessVersion: "0.1.0",
+            adapterVersion: "0.1.0",
+          });
+          expect(dest).toBeTruthy();
+          const err = new Error("simulated EACCES") as NodeJS.ErrnoException;
+          err.code = "EACCES";
+          throw err;
+        },
+        sleepFn: async () => {},
+      },
+    });
+    expect(compiled.cacheHit).toBe(true);
+    expect(await readdir(paths.tmpDir)).toEqual([]);
   });
 });

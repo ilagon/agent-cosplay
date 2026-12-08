@@ -10,6 +10,18 @@ export interface InitResult {
   readonly skipped: readonly string[];
 }
 
+export interface InitCosplayOptions {
+  readonly linkFn?: (existingPath: string, newPath: string) => Promise<void>;
+}
+
+const HARDLINK_UNSUPPORTED_CODES = new Set([
+  "EPERM",
+  "ENOSYS",
+  "EXDEV",
+  "ENOTSUP",
+  "EOPNOTSUPP",
+]);
+
 const DEFAULT_COSPLAY_YAML = [
   "schema_version: 1",
   "# default_profile: coding",
@@ -61,6 +73,7 @@ async function ensureDirectory(dirPath: string): Promise<"created" | "skipped"> 
 async function atomicCreateFileIfMissing(
   filePath: string,
   content: string,
+  linkFn: (existingPath: string, newPath: string) => Promise<void> = link,
 ): Promise<"created" | "skipped"> {
   try {
     const info = await lstat(filePath);
@@ -81,15 +94,32 @@ async function atomicCreateFileIfMissing(
   try {
     await writeFile(tmpPath, content, "utf8");
     try {
-      await link(tmpPath, filePath);
+      await linkFn(tmpPath, filePath);
       return "created";
     } catch (err) {
-      if ((err as NodeJS.ErrnoException).code === "EEXIST") {
+      const code = (err as NodeJS.ErrnoException).code;
+      if (code === "EEXIST") {
         const info = await lstat(filePath);
         if (info.isDirectory()) {
           throw new Error(`Cannot initialize file ${filePath}: path exists and is a directory.`);
         }
         return "skipped";
+      }
+      if (code !== undefined && HARDLINK_UNSUPPORTED_CODES.has(code)) {
+        try {
+          await writeFile(filePath, content, { encoding: "utf8", flag: "wx" });
+          return "created";
+        } catch (wxErr) {
+          const wxCode = (wxErr as NodeJS.ErrnoException).code;
+          if (wxCode === "EEXIST" || wxCode === "EISDIR") {
+            const info = await lstat(filePath);
+            if (info.isDirectory()) {
+              throw new Error(`Cannot initialize file ${filePath}: path exists and is a directory.`);
+            }
+            return "skipped";
+          }
+          throw wxErr;
+        }
       }
       throw err;
     }
@@ -100,7 +130,9 @@ async function atomicCreateFileIfMissing(
 
 export async function initCosplayConfig(
   paths: CosplayPaths = resolveCosplayPaths(),
+  options: InitCosplayOptions = {},
 ): Promise<InitResult> {
+  const linkFn = options.linkFn ?? link;
   await ensureDirectory(paths.configDir);
 
   const created: string[] = [];
@@ -116,24 +148,24 @@ export async function initCosplayConfig(
 
   record(
     paths.cosplayFile,
-    await atomicCreateFileIfMissing(paths.cosplayFile, DEFAULT_COSPLAY_YAML),
+    await atomicCreateFileIfMissing(paths.cosplayFile, DEFAULT_COSPLAY_YAML, linkFn),
   );
   record(
     paths.commonInstructionsFile,
-    await atomicCreateFileIfMissing(paths.commonInstructionsFile, DEFAULT_COMMON_AGENTS_MD),
+    await atomicCreateFileIfMissing(paths.commonInstructionsFile, DEFAULT_COMMON_AGENTS_MD, linkFn),
   );
   record(paths.profilesDir, await ensureDirectory(paths.profilesDir));
 
   const projectsExampleFile = join(paths.configDir, "projects.example.yaml");
   record(
     projectsExampleFile,
-    await atomicCreateFileIfMissing(projectsExampleFile, DEFAULT_PROJECTS_EXAMPLE_YAML),
+    await atomicCreateFileIfMissing(projectsExampleFile, DEFAULT_PROJECTS_EXAMPLE_YAML, linkFn),
   );
 
   const gitignoreFile = join(paths.configDir, ".gitignore");
   record(
     gitignoreFile,
-    await atomicCreateFileIfMissing(gitignoreFile, DEFAULT_GITIGNORE),
+    await atomicCreateFileIfMissing(gitignoreFile, DEFAULT_GITIGNORE, linkFn),
   );
 
   return {

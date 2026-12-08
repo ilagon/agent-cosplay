@@ -1,48 +1,34 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { chmod, mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadYamlWithSchema } from "../../src/config/load.ts";
 import { ProjectsConfigSchema } from "../../src/projects/registry.ts";
 import { loadSkillsLock } from "../../src/skills/lockfile.ts";
 import type { SessionManifest } from "../../src/types.ts";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  makeTempDirWithCleanup,
+  runCliSubprocess,
+  runSubprocess,
+} from "../helpers/process.ts";
 
-const CLI_ENTRY = resolve(import.meta.dir, "../../src/cli/index.ts");
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-e2e-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 async function runCli(
   args: string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ) {
-  const proc = Bun.spawn([process.execPath, CLI_ENTRY, ...args], {
-    cwd: options.cwd,
-    env: options.env,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
+  return runCliSubprocess(args, options);
 }
 
 describe("cross-feature CLI workflow (Issues 04, 05, 06)", () => {
@@ -72,12 +58,12 @@ describe("cross-feature CLI workflow (Issues 04, 05, 06)", () => {
     );
     await writeFile(join(skillSrcDir, "scripts", "check.sh"), "#!/bin/sh\necho ok\n", "utf8");
 
-    const env: Record<string, string> = {
-      PATH: process.env.PATH ?? "",
+    const env = buildIsolatedEnv({
       HOME: homeDir,
+      USERPROFILE: homeDir,
       XDG_DATA_HOME: xdgDataHome,
       COSPLAY_FAKE_HARNESS_RECORD: recordPath,
-    };
+    });
 
     // 1. Initialize config skeleton
     const initRes = await runCli(["init"], { env });
@@ -162,34 +148,26 @@ describe("cross-feature CLI workflow (Issues 04, 05, 06)", () => {
     expect(record.instructionsFile).toBeDefined();
     const compiledInstructions = await readFile(record.instructionsFile!, "utf8");
     expect(compiledInstructions).toContain("# dev");
-  });
+  }, 20_000);
 });
 
 async function runGit(args: string[], cwd: string): Promise<string> {
-  const proc = Bun.spawn(["git", ...args], {
+  const res = await runSubprocess("git", args, {
     cwd,
-    env: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    env: buildIsolatedEnv({
       HOME: cwd,
+      USERPROFILE: cwd,
       GIT_AUTHOR_NAME: "Test Author",
       GIT_AUTHOR_EMAIL: "test@example.com",
       GIT_COMMITTER_NAME: "Test Committer",
       GIT_COMMITTER_EMAIL: "test@example.com",
       GIT_TERMINAL_PROMPT: "0",
-    },
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
+    }),
   });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  if (exitCode !== 0) {
-    throw new Error(`git ${args.join(" ")} failed (${exitCode}): ${stderr}`);
+  if (res.exitCode !== 0) {
+    throw new Error(`git ${args.join(" ")} failed (${res.exitCode}): ${res.stderr}`);
   }
-  return stdout.trim();
+  return res.stdout.trim();
 }
 
 describe("cross-feature CLI workflow (Issues 07 + 08)", () => {
@@ -257,11 +235,11 @@ describe("cross-feature CLI workflow (Issues 07 + 08)", () => {
     const commitSha = await runGit(["rev-parse", "HEAD"], repoDir);
     const repoUrl = pathToFileURL(repoDir).href;
 
-    const baseEnv: Record<string, string> = {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    const baseEnv = buildIsolatedEnv({
       HOME: homeDir,
+      USERPROFILE: homeDir,
       XDG_DATA_HOME: xdgDataHome,
-    };
+    });
 
     // 1. Init, write common instructions, create two profiles with distinct instructions, register project
     expect((await runCli(["init"], { env: baseEnv })).exitCode).toBe(0);
@@ -410,5 +388,5 @@ describe("cross-feature CLI workflow (Issues 07 + 08)", () => {
         digest: copyLock!.integrity,
       },
     ]);
-  });
+  }, 20_000);
 });

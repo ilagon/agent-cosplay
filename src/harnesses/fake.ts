@@ -1,5 +1,6 @@
 import { existsSync } from "node:fs";
-import { resolve } from "node:path";
+import { dirname, resolve } from "node:path";
+import { fileURLToPath } from "node:url";
 import type {
   Capabilities,
   Diagnostic,
@@ -10,7 +11,9 @@ import type {
 } from "./adapter.ts";
 import type { EnvMap, SessionManifest } from "../types.ts";
 
-const FAKE_BIN_PATH = resolve(import.meta.dir, "./fake-bin.ts");
+export const FAKE_VERIFIED_PLATFORMS: readonly NodeJS.Platform[] = ["darwin", "linux", "win32"];
+
+const FAKE_BIN_PATH = resolve(dirname(fileURLToPath(import.meta.url)), "./fake-bin.ts");
 
 /**
  * The fake harness re-runs the current executable on fake-bin.ts, which only exists when
@@ -35,8 +38,12 @@ export class FakeHarnessAdapter implements HarnessAdapter {
   }
 
   async capabilities(_installation: HarnessInstallation, _env?: EnvMap): Promise<Capabilities> {
+    const verifiedPlatforms = FAKE_VERIFIED_PLATFORMS.includes(process.platform)
+      ? FAKE_VERIFIED_PLATFORMS
+      : [...FAKE_VERIFIED_PLATFORMS, process.platform];
     return {
       strictIsolation: true,
+      verifiedPlatforms,
       notes: "Inert fake harness for testing and walking-skeleton verification",
     };
   }

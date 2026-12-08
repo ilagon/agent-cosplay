@@ -1,5 +1,15 @@
-import { mkdir, mkdtemp, rename, rm, stat } from "node:fs/promises";
-import { dirname, join, resolve } from "node:path";
+import { mkdtemp, rm, stat } from "node:fs/promises";
+import { join, resolve } from "node:path";
+import {
+  ensureDirectoryForPublish,
+  publishDirectoryAtomically,
+  type PublishDirectoryAtomicallyOptions,
+} from "../config/atomic.ts";
+import {
+  isUncPath,
+  isWindowsDrivePath,
+  pathsEqual,
+} from "../config/platform.ts";
 import { computeSkillDirectoryDigest } from "./digest.ts";
 import {
   getSkillVisibleName,
@@ -38,11 +48,35 @@ export function resolveRegistryRevisionPath(
   return candidate;
 }
 
+function isLocalPathSource(source: string): boolean {
+  if (source.includes("://")) {
+    return false;
+  }
+  return (
+    source.startsWith("/") ||
+    source.startsWith("\\") ||
+    isWindowsDrivePath(source) ||
+    isUncPath(source)
+  );
+}
+
+export function skillSourcesEqual(
+  a: string,
+  b: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  if (isLocalPathSource(a) && isLocalPathSource(b)) {
+    return pathsEqual(a, b, platform);
+  }
+  return a === b;
+}
+
 export function checkDuplicateVisibleName(
   qualifiedId: string,
   visibleName: string,
   source: string,
   existingLock: SkillsLock,
+  platform: NodeJS.Platform = process.platform,
 ): void {
   const targetLower = visibleName.toLowerCase();
 
@@ -58,7 +92,7 @@ export function checkDuplicateVisibleName(
       );
     }
 
-    if (existingEntry.source !== source) {
+    if (!skillSourcesEqual(existingEntry.source, source, platform)) {
       throw new SkillValidationError(
         `Duplicate visible skill name "${visibleName}": "${existingId}" is already registered from a different source (${existingEntry.source})`,
       );
@@ -72,6 +106,7 @@ export async function publishImmutableRevision(
   revisionDir: string,
   tmpDir: string,
   stagePrefix = "skill-import-",
+  publishOptions?: PublishDirectoryAtomicallyOptions,
 ): Promise<void> {
   // Check if revision already exists — never mutate an existing immutable revision in place.
   const existingStat = await stat(revisionDir).catch((err: NodeJS.ErrnoException) => {
@@ -98,7 +133,7 @@ export async function publishImmutableRevision(
     return;
   }
 
-  await mkdir(tmpDir, { recursive: true });
+  await ensureDirectoryForPublish(tmpDir, publishOptions);
   const stageDir = await mkdtemp(join(tmpDir, stagePrefix));
 
   try {
@@ -110,21 +145,20 @@ export async function publishImmutableRevision(
       );
     }
 
-    await mkdir(dirname(revisionDir), { recursive: true });
-    try {
-      await rename(stageDir, revisionDir);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "EEXIST" || code === "ENOTEMPTY" || code === "EISDIR") {
-        // Another concurrent publish created the same revision; verify integrity and clean up staging.
+    await publishDirectoryAtomically(
+      stageDir,
+      revisionDir,
+      async () => {
         const existingDigest = await computeSkillDirectoryDigest(revisionDir);
-        if (existingDigest === expectedIntegrity) {
-          await rm(stageDir, { recursive: true, force: true }).catch(() => {});
-          return;
+        if (existingDigest !== expectedIntegrity) {
+          throw new SkillValidationError(
+            `Existing immutable registry revision at ${revisionDir} failed integrity verification (expected ${expectedIntegrity}, got ${existingDigest}); refusing to mutate in place`,
+            revisionDir,
+          );
         }
-      }
-      throw err;
-    }
+      },
+      publishOptions,
+    );
   } catch (err) {
     await rm(stageDir, { recursive: true, force: true }).catch(() => {});
     throw err;

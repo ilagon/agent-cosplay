@@ -12,6 +12,7 @@ import {
   checkDuplicateVisibleName,
   publishImmutableRevision,
   resolveRegistryRevisionPath,
+  skillSourcesEqual,
 } from "./publish.ts";
 import {
   inspectSkillDirectory,
@@ -34,6 +35,7 @@ export interface LocalSkillPreImportInfo {
 export interface ImportLocalSkillOptions {
   readonly namespace?: string;
   readonly cwd?: string;
+  readonly platform?: NodeJS.Platform;
   readonly onBeforeImport?: (info: LocalSkillPreImportInfo) => void | Promise<void>;
   readonly onBeforeLockfileWrite?: () => void | Promise<void>;
 }
@@ -89,8 +91,15 @@ export async function importLocalSkill(
     inspection.revision,
   );
 
+  const platform = options.platform ?? process.platform;
   const existingLock = await loadSkillsLock(paths.skillsLockFile);
-  checkDuplicateVisibleName(qualifiedId, visibleName, inspection.sourceRealRoot, existingLock);
+  checkDuplicateVisibleName(
+    qualifiedId,
+    visibleName,
+    inspection.sourceRealRoot,
+    existingLock,
+    platform,
+  );
 
   const preImportInfo: LocalSkillPreImportInfo = {
     id: qualifiedId,
@@ -113,7 +122,7 @@ export async function importLocalSkill(
     existingEntry !== undefined &&
     existingEntry.revision === inspection.revision &&
     existingEntry.integrity === inspection.integrity &&
-    existingEntry.source === inspection.sourceRealRoot;
+    skillSourcesEqual(existingEntry.source, inspection.sourceRealRoot, platform);
 
   // Phase 2: publish immutable revision atomically (or verify existing immutable revision).
   await publishImmutableRevision(

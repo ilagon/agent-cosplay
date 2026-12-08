@@ -1,22 +1,28 @@
 import { lstat, mkdir, readdir, rm, stat } from "node:fs/promises";
-import { basename, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import type { Command } from "commander";
 import { stringify as stringifyYaml } from "yaml";
 import { atomicWriteFile } from "../config/atomic.ts";
 import { loadCosplayConfig, loadProfile } from "../config/load.ts";
 import { resolveCosplayPaths, type CosplayPaths } from "../config/paths.ts";
+import {
+  getEnvValue,
+  getPathModule,
+  isWindowsPlatform,
+  pathsEqual,
+} from "../config/platform.ts";
 import { ProfileNameSchema } from "../config/schemas.ts";
 import {
   createClackPromptAdapter,
   isInteractiveTty,
   type PromptAdapter,
 } from "../cli/prompts.ts";
+import { runInteractiveProcess } from "../runtime/process.ts";
 import { enableSkill } from "../skills/enable.ts";
 import { loadSkillsLock } from "../skills/lockfile.ts";
 import { groupSkillsByPackage, pickSkillsForProfile } from "../skills/picker.ts";
 import type { EnvMap } from "../types.ts";
 import { compareStrings } from "../util/compare.ts";
-import { spawnWithSignalForwarding } from "../util/spawn.ts";
 
 export interface ProfileListItem {
   readonly name: string;
@@ -53,7 +59,7 @@ export function assertValidProfileName(name: string, profilesDir: string): strin
 
   const root = resolve(profilesDir);
   const target = resolve(root, name);
-  if (dirname(target) !== root) {
+  if (!pathsEqual(dirname(target), root)) {
     throw new Error(`Invalid profile name "${name}": resolved path escapes ${root}.`);
   }
 
@@ -318,14 +324,23 @@ export interface ParsedEditorCommand {
   readonly args: readonly string[];
 }
 
-export function parseEditorCommand(rawEditor: string): ParsedEditorCommand {
+function noEditorConfiguredMessage(platform: NodeJS.Platform = process.platform): string {
+  if (isWindowsPlatform(platform)) {
+    return 'No editor configured. Set the EDITOR environment variable (for example: EDITOR="code --wait" or EDITOR=notepad).';
+  }
+  return 'No editor configured. Set the EDITOR environment variable (for example: EDITOR="code --wait" or EDITOR=vi).';
+}
+
+export function parseEditorCommand(
+  rawEditor: string,
+  platform: NodeJS.Platform = process.platform,
+): ParsedEditorCommand {
   const trimmed = rawEditor.trim();
   if (trimmed.length === 0) {
-    throw new Error(
-      'No editor configured. Set the EDITOR environment variable (for example: EDITOR="code --wait" or EDITOR=vi).',
-    );
+    throw new Error(noEditorConfiguredMessage(platform));
   }
 
+  const windows = isWindowsPlatform(platform);
   const tokens: string[] = [];
   let current = "";
   let inToken = false;
@@ -348,7 +363,7 @@ export function parseEditorCommand(rawEditor: string): ParsedEditorCommand {
         quote = null;
       } else if (ch === "\\" && i + 1 < trimmed.length) {
         const next = trimmed[i + 1]!;
-        if (next === '"' || next === "\\") {
+        if (next === '"' || (!windows && next === "\\")) {
           current += next;
           i += 1;
         } else {
@@ -366,7 +381,7 @@ export function parseEditorCommand(rawEditor: string): ParsedEditorCommand {
       continue;
     }
 
-    if (ch === "\\" && i + 1 < trimmed.length) {
+    if (!windows && ch === "\\" && i + 1 < trimmed.length) {
       current += trimmed[i + 1]!;
       inToken = true;
       i += 1;
@@ -396,9 +411,7 @@ export function parseEditorCommand(rawEditor: string): ParsedEditorCommand {
 
   const [command, ...args] = tokens;
   if (!command) {
-    throw new Error(
-      'No editor configured. Set the EDITOR environment variable (for example: EDITOR="code --wait" or EDITOR=vi).',
-    );
+    throw new Error(noEditorConfiguredMessage(platform));
   }
 
   return { command, args };
@@ -419,8 +432,15 @@ const TTY_ONLY_EDITORS = new Set([
   "ed",
 ]);
 
-function requiresInteractiveTty(command: string, args: readonly string[]): boolean {
-  const name = basename(command).toLowerCase();
+const WINDOWS_EDITOR_SUFFIX_PATTERN = /\.(?:exe|cmd|bat|com)$/i;
+
+export function requiresInteractiveTty(
+  command: string,
+  args: readonly string[],
+  platform: NodeJS.Platform = process.platform,
+): boolean {
+  const pathMod = getPathModule(platform);
+  const name = pathMod.basename(command).toLowerCase().replace(WINDOWS_EDITOR_SUFFIX_PATTERN, "");
   if (TTY_ONLY_EDITORS.has(name)) {
     return true;
   }
@@ -492,11 +512,12 @@ export async function editProfile(options: EditProfileOptions): Promise<EditProf
     targetFile = resolvedInstructions;
   }
 
-  const rawEditor = (env.EDITOR !== undefined ? env.EDITOR : env.VISUAL)?.trim();
+  const configuredEditor = getEnvValue(env, "EDITOR");
+  const rawEditor = (
+    configuredEditor !== undefined ? configuredEditor : getEnvValue(env, "VISUAL")
+  )?.trim();
   if (!rawEditor) {
-    throw new Error(
-      'No editor configured. Set the EDITOR environment variable (for example: EDITOR="code --wait" or EDITOR=vi).',
-    );
+    throw new Error(noEditorConfiguredMessage());
   }
 
   const { command, args } = parseEditorCommand(rawEditor);
@@ -509,7 +530,8 @@ export async function editProfile(options: EditProfileOptions): Promise<EditProf
 
   let exitCode: number;
   try {
-    exitCode = (await spawnWithSignalForwarding([command, ...args, targetFile], { env })).code;
+    const outcome = await runInteractiveProcess(command, [...args, targetFile], { env });
+    exitCode = outcome.exitCode;
   } catch (err) {
     const detail = err instanceof Error ? err.message : String(err);
     throw new Error(

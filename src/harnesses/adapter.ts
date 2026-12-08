@@ -8,9 +8,98 @@ export interface HarnessInstallation {
   readonly version: string;
 }
 
+export type EmpiricalVerificationStatus = "verified" | "unverified";
+
+export interface PlatformVerification {
+  readonly platform: NodeJS.Platform;
+  readonly status: EmpiricalVerificationStatus;
+  readonly verifiedPlatforms: readonly NodeJS.Platform[];
+  readonly warning?: string;
+}
+
 export interface Capabilities {
   readonly strictIsolation: boolean;
   readonly notes?: string;
+  readonly verifiedPlatforms?: readonly NodeJS.Platform[];
+}
+
+export function formatPlatformDisplayName(platform: NodeJS.Platform = process.platform): string {
+  switch (platform) {
+    case "darwin":
+      return "macOS";
+    case "win32":
+      return "Windows";
+    case "linux":
+      return "Linux";
+    default:
+      return platform;
+  }
+}
+
+export function buildPlatformVerification(
+  harnessId: string,
+  verifiedPlatforms: readonly NodeJS.Platform[],
+  platform: NodeJS.Platform = process.platform,
+): PlatformVerification {
+  const verified = verifiedPlatforms.includes(platform);
+  if (verified) {
+    return {
+      platform,
+      status: "verified",
+      verifiedPlatforms: [...verifiedPlatforms],
+    };
+  }
+
+  const osLabel = formatPlatformDisplayName(platform);
+  const verifiedLabels =
+    verifiedPlatforms.length > 0
+      ? verifiedPlatforms.map((p) => formatPlatformDisplayName(p)).join(", ")
+      : "none";
+  return {
+    platform,
+    status: "unverified",
+    verifiedPlatforms: [...verifiedPlatforms],
+    warning: `Strict isolation for "${harnessId}" is unverified on ${osLabel} (empirically verified on: ${verifiedLabels}). Launch remains allowed with full fail-closed checks; see docs/harness-compatibility.md.`,
+  };
+}
+
+export function resolvePlatformVerification(
+  harnessId: string,
+  capabilities: Capabilities | null,
+  platform: NodeJS.Platform = process.platform,
+): PlatformVerification | null {
+  if (capabilities === null || !capabilities.strictIsolation) {
+    return null;
+  }
+
+  if (capabilities.verifiedPlatforms !== undefined) {
+    return buildPlatformVerification(harnessId, capabilities.verifiedPlatforms, platform);
+  }
+
+  return buildPlatformVerification(harnessId, [platform], platform);
+}
+
+export function formatPlatformUnverifiedSuffix(
+  platformVerification: PlatformVerification | null | undefined,
+): string {
+  return platformVerification?.status === "unverified"
+    ? ` (unverified on ${formatPlatformDisplayName(platformVerification.platform)})`
+    : "";
+}
+
+export function buildPlatformUnverifiedDiagnostic(
+  harnessId: string,
+  platformVerification: PlatformVerification,
+): Diagnostic {
+  const osLabel = formatPlatformDisplayName(platformVerification.platform);
+  return {
+    severity: "warning",
+    code: "HARNESS_PLATFORM_UNVERIFIED",
+    message:
+      platformVerification.warning ??
+      `Strict isolation for "${harnessId}" is unverified on ${osLabel}.`,
+    remediation: `Strict isolation checks remain active, but live "${harnessId}" behavior on ${osLabel} has not yet been empirically verified. See docs/harness-compatibility.md.`,
+  };
 }
 
 export interface Diagnostic {

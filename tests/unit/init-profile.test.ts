@@ -1,5 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, rm, stat, writeFile } from "node:fs/promises";
+import { mkdir, mkdtemp, readdir, readFile, rename, rm, stat, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { parse as parseYaml } from "yaml";
@@ -10,9 +10,12 @@ import {
   formatProfileList,
   listProfiles,
   parseEditorCommand,
+  requiresInteractiveTty,
 } from "../../src/commands/profile.ts";
+import { atomicWriteFile } from "../../src/config/atomic.ts";
 import { loadCosplayConfig, loadProfile } from "../../src/config/load.ts";
 import { resolveCosplayPaths } from "../../src/config/paths.ts";
+import { buildIsolatedEnv, createExecutableShim } from "../helpers/process.ts";
 
 const tempDirs: string[] = [];
 
@@ -135,6 +138,130 @@ describe("initCosplayConfig", () => {
     await mkdir(paths2.cosplayFile, { recursive: true });
 
     await expect(initCosplayConfig(paths2)).rejects.toThrow(paths2.cosplayFile);
+  });
+
+  test("falls back cleanly to exclusive file creation when hardlinks are unsupported (EPERM, ENOSYS, EXDEV)", async () => {
+    for (const code of ["EPERM", "ENOSYS", "EXDEV"] as const) {
+      const homeDir = await makeTempHome();
+      const paths = resolveCosplayPaths({}, homeDir);
+
+      let linkAttempts = 0;
+      const failingLink = async (): Promise<void> => {
+        linkAttempts += 1;
+        const err = new Error(`hardlink unsupported: ${code}`) as NodeJS.ErrnoException;
+        err.code = code;
+        throw err;
+      };
+
+      const first = await initCosplayConfig(paths, { linkFn: failingLink });
+      expect(linkAttempts).toBe(4);
+      expect(first.created).toHaveLength(5);
+      expect(first.skipped).toEqual([]);
+      expect((await loadCosplayConfig(paths.cosplayFile)).schema_version).toBe(1);
+
+      // No leftover .tmp files
+      const entries = await readdir(paths.configDir);
+      expect(entries.filter((name) => name.endsWith(".tmp"))).toEqual([]);
+
+      // Existing user files remain untouched on subsequent runs even with failing linkFn
+      const customContent = "# user custom\nschema_version: 1\n";
+      await writeFile(paths.cosplayFile, customContent, "utf8");
+      const second = await initCosplayConfig(paths, { linkFn: failingLink });
+      expect(second.created).toEqual([]);
+      expect(second.skipped).toHaveLength(5);
+      expect(await readFile(paths.cosplayFile, "utf8")).toBe(customContent);
+    }
+  });
+});
+
+describe("atomicWriteFile", () => {
+  test("retries boundedly on transient Windows EPERM, EACCES, and EBUSY rename errors and succeeds once lock clears", async () => {
+    const dir = await makeTempHome();
+    const target = join(dir, "config.yaml");
+    const transientCodes = ["EPERM", "EACCES", "EBUSY"] as const;
+
+    let calls = 0;
+    const delays: number[] = [];
+    await atomicWriteFile(target, "schema_version: 1\n", {
+      platform: "win32",
+      maxAttempts: 5,
+      baseDelayMs: 5,
+      sleepFn: async (ms) => {
+        delays.push(ms);
+      },
+      renameFn: async (from, to) => {
+        calls += 1;
+        if (calls <= transientCodes.length) {
+          const err = new Error(`transient ${transientCodes[calls - 1]}`) as NodeJS.ErrnoException;
+          err.code = transientCodes[calls - 1];
+          throw err;
+        }
+        await rename(from, to);
+      },
+    });
+
+    expect(calls).toBe(4);
+    expect(delays).toEqual([5, 10, 15]);
+    expect(await readFile(target, "utf8")).toBe("schema_version: 1\n");
+    expect((await readdir(dir)).filter((e) => e.endsWith(".tmp"))).toEqual([]);
+  });
+
+  test("stops after bounded attempts when transient error persists, cleans up temp file, and does not retry on POSIX or non-transient errors", async () => {
+    const dir = await makeTempHome();
+    const target = join(dir, "persisted-fail.yaml");
+
+    let winAttempts = 0;
+    await expect(
+      atomicWriteFile(target, "data\n", {
+        platform: "win32",
+        maxAttempts: 3,
+        baseDelayMs: 1,
+        sleepFn: async () => {},
+        renameFn: async () => {
+          winAttempts += 1;
+          const err = new Error("busy") as NodeJS.ErrnoException;
+          err.code = "EBUSY";
+          throw err;
+        },
+      }),
+    ).rejects.toThrow("busy");
+    expect(winAttempts).toBe(3);
+    expect((await readdir(dir)).filter((e) => e.endsWith(".tmp"))).toEqual([]);
+
+    // Non-transient error fails immediately on Windows
+    let nonTransientAttempts = 0;
+    await expect(
+      atomicWriteFile(target, "data\n", {
+        platform: "win32",
+        maxAttempts: 5,
+        sleepFn: async () => {},
+        renameFn: async () => {
+          nonTransientAttempts += 1;
+          const err = new Error("missing") as NodeJS.ErrnoException;
+          err.code = "ENOENT";
+          throw err;
+        },
+      }),
+    ).rejects.toThrow("missing");
+    expect(nonTransientAttempts).toBe(1);
+
+    // POSIX does not retry EPERM
+    let posixAttempts = 0;
+    await expect(
+      atomicWriteFile(target, "data\n", {
+        platform: "linux",
+        maxAttempts: 5,
+        sleepFn: async () => {},
+        renameFn: async () => {
+          posixAttempts += 1;
+          const err = new Error("eperm") as NodeJS.ErrnoException;
+          err.code = "EPERM";
+          throw err;
+        },
+      }),
+    ).rejects.toThrow("eperm");
+    expect(posixAttempts).toBe(1);
+    expect((await readdir(dir)).filter((e) => e.endsWith(".tmp"))).toEqual([]);
   });
 });
 
@@ -329,6 +456,68 @@ describe("parseEditorCommand", () => {
     expect(() => parseEditorCommand('code "--wait')).toThrow(/unterminated/i);
     expect(() => parseEditorCommand("code '--wait")).toThrow(/unterminated/i);
   });
+
+  test("preserves literal Windows path backslashes (unquoted, quoted with spaces, and UNC paths) while keeping POSIX escaping on Unix", () => {
+    expect(
+      parseEditorCommand('"C:\\Program Files\\Microsoft VS Code\\bin\\code.cmd" --wait', "win32"),
+    ).toEqual({
+      command: "C:\\Program Files\\Microsoft VS Code\\bin\\code.cmd",
+      args: ["--wait"],
+    });
+
+    expect(parseEditorCommand("C:\\Tools\\Editor\\ed.exe --flag", "win32")).toEqual({
+      command: "C:\\Tools\\Editor\\ed.exe",
+      args: ["--flag"],
+    });
+
+    expect(
+      parseEditorCommand('"\\\\server\\share\\tools\\editor.exe" --wait', "win32"),
+    ).toEqual({
+      command: "\\\\server\\share\\tools\\editor.exe",
+      args: ["--wait"],
+    });
+
+    expect(
+      parseEditorCommand("\\\\server\\share\\code.cmd --marker '$HOME;echo NO'", "win32"),
+    ).toEqual({
+      command: "\\\\server\\share\\code.cmd",
+      args: ["--marker", "$HOME;echo NO"],
+    });
+
+    // Inside double quotes on Windows, escaped \" still unescapes to literal quote
+    expect(parseEditorCommand('"C:\\Tools\\ed.exe" --title "hello \\"world\\""', "win32")).toEqual({
+      command: "C:\\Tools\\ed.exe",
+      args: ["--title", 'hello "world"'],
+    });
+
+    // On POSIX, backslash still escapes spaces outside quotes and \\ inside double quotes
+    expect(parseEditorCommand("/opt/my\\ editor/bin/ed --wait", "linux")).toEqual({
+      command: "/opt/my editor/bin/ed",
+      args: ["--wait"],
+    });
+
+    // OS-appropriate hint text when empty
+    expect(() => parseEditorCommand("", "win32")).toThrow(/notepad/i);
+    expect(() => parseEditorCommand("", "win32")).toThrow(/code --wait/i);
+    expect(() => parseEditorCommand("", "linux")).toThrow(/EDITOR=vi/);
+  });
+
+  test("requiresInteractiveTty strips .exe/.cmd/.bat suffixes when detecting TTY-only editors", () => {
+    for (const cmd of [
+      "vim.exe",
+      "C:\\Tools\\nvim.exe",
+      "C:\\Tools\\nano.cmd",
+      "C:\\Tools\\vi.BAT",
+      "hx.exe",
+    ]) {
+      expect(requiresInteractiveTty(cmd, [], "win32")).toBe(true);
+    }
+
+    expect(requiresInteractiveTty("C:\\Tools\\emacs.exe", ["-nw"], "win32")).toBe(true);
+    expect(requiresInteractiveTty("C:\\Tools\\emacs.exe", [], "win32")).toBe(false);
+    expect(requiresInteractiveTty("C:\\Tools\\code.cmd", ["--wait"], "win32")).toBe(false);
+    expect(requiresInteractiveTty("notepad.exe", [], "win32")).toBe(false);
+  });
 });
 
 describe("editProfile", () => {
@@ -407,5 +596,47 @@ describe("editProfile", () => {
       isTTY: false,
     });
     expect(failed.exitCode).toBe(3);
+  });
+
+  test("launches cross-platform editor shim (.cmd on Windows, POSIX executable on Unix) via PATH and rejects .exe TTY editors in non-TTY mode", async () => {
+    const homeDir = await makeTempHome();
+    const paths = resolveCosplayPaths({}, homeDir);
+    await initCosplayConfig(paths);
+    await createProfile({ name: "coding", paths });
+
+    // No silent notepad fallback when EDITOR and VISUAL are unset
+    await expect(
+      editProfile({ name: "coding", paths, env: {}, isTTY: true }),
+    ).rejects.toThrow(process.platform === "win32" ? /notepad/i : /EDITOR=vi/);
+
+    // Rejects vim.exe in non-TTY mode
+    await expect(
+      editProfile({ name: "coding", paths, env: { EDITOR: "vim.exe" }, isTTY: false }),
+    ).rejects.toThrow(/non-interactive|TTY/i);
+
+    // Cross-platform shim resolved via PATH (tests PATHEXT + safe .cmd spawn on Windows)
+    const binDir = join(homeDir, "editor bin");
+    const shim = await createExecutableShim({
+      dir: binDir,
+      name: "my-editor",
+      scriptContent: [
+        'import { readFileSync, writeFileSync } from "node:fs";',
+        "const args = process.argv.slice(2);",
+        "const target = args[args.length - 1];",
+        "if (!target) process.exit(2);",
+        'const content = readFileSync(target, "utf8");',
+        'writeFileSync(target, `${content}description: Edited via shim\\n`, "utf8");',
+      ].join("\n"),
+    });
+
+    const res = await editProfile({
+      name: "coding",
+      paths,
+      env: buildIsolatedEnv({ EDITOR: `${shim.name} --wait` }, { prependPath: [binDir] }),
+      isTTY: false,
+    });
+    expect(res.exitCode).toBe(0);
+    const loaded = await loadProfile("coding", paths);
+    expect(loaded.description).toBe("Edited via shim");
   });
 });

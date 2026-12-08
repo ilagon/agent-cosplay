@@ -4,11 +4,19 @@ Versioned compatibility and isolation evidence for each AI coding harness evalua
 
 ## Summary
 
-| Harness | Tested Version | Platform | Strict Mode Verdict | Isolation Mechanism | Auth | Notes |
+| Harness | Tested Versions | Platforms Verified | Strict Mode Verdict | Isolation Mechanism | Auth | Notes |
 | --- | --- | --- | --- | --- | --- | --- |
-| Antigravity CLI (`agy`) | `1.5.25` | macOS `27.0.1` (`arm64`) | **Conditional Go** (fail-closed) | `--add-dir <env-dir>` + generated `.agents/{skills,plugins,rules}.json` and `AGENTS.md` | Native macOS Keychain (shared, no separate login, no credential copying) | Fails closed if `~/.gemini/skills/`, `~/.gemini/antigravity-cli/skills/`, or non-empty standalone global `AGENTS.md`/`GEMINI.md` files exist. Repro: `spikes/02-antigravity/run.py`. |
-| Claude Code (`claude`) | `2.1.332` (also `2.1.337`) | macOS `27.0` (`arm64`) | **Go** | `--setting-sources project,local` + `--plugin-dir <env>` + `--append-system-prompt-file` + `--settings` (auto memory off) | Native OAuth (shared, no separate login) | Resume must be pinned to the profile by Cosplay. Works inside Orca with its plugins passed through. See "Claude Code" below |
+| Antigravity CLI (`agy`) | `1.5.25` (macOS), `1.5.26` (Windows) | macOS `27.0.1` (`arm64`), Windows 11 Pro `26H2` (`10.0.26300.9974`, `x64`); Linux **unverified** | **Conditional Go** (fail-closed) | `--add-dir <env-dir>` + generated `.agents/{skills,plugins,rules}.json` and `AGENTS.md` | Native macOS Keychain / Windows Credential Manager (`LegacyGeneric:target=gemini:antigravity`) — shared, no separate login, no credential copying | Fails closed if `~/.gemini/skills/`, `~/.gemini/antigravity-cli/skills/`, or non-empty standalone global `AGENTS.md`/`GEMINI.md` files exist. Repro: `spikes/02-antigravity/run.py`, `bun run smoke:native tests/smoke/agy-native.test.ts`. |
+| Claude Code (`claude`) | `2.1.332` / `2.1.337` (macOS), `2.1.339` (Windows) | macOS `27.0` (`arm64`), Windows 11 Pro `26H2` (`10.0.26300.9974`, `x64`); Linux **unverified** | **Go** | `--setting-sources project,local` + `--plugin-dir <env>` + `--append-system-prompt-file` + `--settings` (auto memory off) | Native OAuth (`~/.claude/.credentials.json` on Windows, native OAuth on macOS; `apiKeySource: none`) — shared, no separate login | Resume must be pinned to the profile by Cosplay. Works inside Orca with its hooks-only plugins passed through. Repro: `bun run smoke:native`. |
 | Codex (`codex`) | _Deferred_ | — | _Deferred_ | — | — | Deferred in v0.1 (no subscription). |
+
+### Per-OS Verification Status
+
+| Harness | macOS (`darwin`) | Windows (`win32`) | Linux (`linux`) |
+| --- | --- | --- | --- |
+| Claude Code (`claude`) | **Verified** (`2.1.332` / `2.1.337`, `arm64`, `2026-12-07` & `2026-12-08`) | **Verified** (`2.1.339`, `x64`, `2026-12-08`) | **Unverified** — launch allowed with full fail-closed checks + `unverified on Linux` warning in `harness list`, `inspect`, and `doctor` |
+| Antigravity CLI (`agy`) | **Verified** (`1.5.25`, `arm64`, `2026-12-07`) | **Verified** (`1.5.26`, `x64`, `2026-12-08`) | **Unverified** — launch allowed with full fail-closed checks + `unverified on Linux` warning in `harness list`, `inspect`, and `doctor` |
+| Codex (`codex`) | _Deferred_ | _Deferred_ | _Deferred_ |
 
 ---
 
@@ -147,6 +155,27 @@ Measured via filesystem `mtime` snapshots across `~/.gemini`, `~/.gemini/config`
 | **`SIGINT` JSON `status` field** | `cli/headless.md` documents `"status": "INTERRUPTED"`. | Emits `"status": "ERROR"` with `"error": "interrupted"` and `"finished_reason": "interrupted"`, exit code `1`. | Check `finished_reason`/`error` alongside non-zero exit status. |
 | **Bundled Skills exclusion matching** | `customization-discovery.md` states `exclude` matches by folder name. | Confirmed for Bundled Skills (`antigravity_guide`, `agy-customizations`): matches **directory name** (`antigravity_guide`), not hyphenated frontmatter name (`antigravity-guide`). | Keep Bundled Skills allowed by default; match directory name if ever excluding. |
 
+### Windows Empirical Verification (`agy 1.5.26`, `win32` `x64`)
+
+**Verified on:** `2026-12-08`  
+**Installed binary:** `C:\Users\loren\AppData\Local\agy\bin\agy.exe`, version `1.5.26` (resolved via `PATHEXT`)  
+**Platform:** Windows 11 Pro `26H2` (`10.0.26300.9974`, `x64`)  
+**Repro:** `bun run smoke:native tests/smoke/agy-native.test.ts` (opt-in `COSPLAY_NATIVE_SMOKE=1`)
+
+**Verdict on Windows:** **Conditional Go** (fail-closed), matching macOS strict-isolation guarantees with zero Windows-only escape hatches.
+
+- **Config & customization paths on Windows:** `%LOCALAPPDATA%\agy\bin\` holds only the CLI executable; all customization discovery uses `%USERPROFILE%\.gemini\` (`config/`, `skills/`, `antigravity-cli/`) and `%USERPROFILE%\.agents\skills\`, matching macOS. Cosplay's `USERPROFILE`-first home resolution ensures PowerShell, `cmd.exe`, and Git Bash (`C:\Program Files\Git\bin\bash.exe`) inspect the exact same home directory that native `agy.exe` reads.
+- **Fail-closed blocking confirmed on live host:** Host `%USERPROFILE%\.gemini\skills\impeccable\SKILL.md` was present (not mutated). `AntigravityAdapter.inspectAmbient()` and `validate()` detected it on disk and failed closed with `AGY_UNSUPPRESSIBLE_GEMINI_SKILLS`. In a live `stream-json` turn, `impeccable` was hidden from `agy -p /skills --output-format json` yet **still leaked into the live model prompt (`has_impeccable: true`)**, confirming why fail-closed disk scanning of `%USERPROFILE%\.gemini\skills\` is essential on Windows as well as macOS.
+- **Concurrent two-Profile isolation evidence (same clean Git fixture project):**
+  - Host Unmanaged Skills present during test (untouched): `40` in `%USERPROFILE%\.agents\skills\`, `40` in `%USERPROFILE%\.gemini\config\skills\`, `5` plugins in `%USERPROFILE%\.gemini\config\plugins\`. Baseline `agy -p /skills --output-format json` returned `46` skills.
+  - **Concurrent `/skills` inventory:** Profile A (`--add-dir <env-a>`, with `win-agy-profile-a` + same-name shadow `tdd`) saw `10` skills (`win-agy-profile-a`, `tdd`, `win-agy-proj-skill`, `7` bundled); Profile B (`--add-dir <env-b>`, with `win-agy-profile-b`) saw `9` skills (`win-agy-profile-b`, `win-agy-proj-skill`, `7` bundled). Zero cross-profile leakage and zero leaked skills from `%USERPROFILE%\.agents\skills\`, `%USERPROFILE%\.gemini\config\skills\`, or `%USERPROFILE%\.gemini\config\plugins\`.
+  - **Live `stream-json` turns:** Both concurrent sessions reported exact Windows `init.cwd` matching `projectRealPath`. Profile A loaded `WIN_AGY_PROJECT_MARKER_7391` + `WIN_AGY_PROFILE_A_4412` cumulatively (zero Profile B marker), shadowed `tdd` with Profile A's copy (`SHADOW_TDD_WIN_5511`), and suppressed unmanaged skills (`grilling: false`); Profile B loaded `WIN_AGY_PROJECT_MARKER_7391` + `WIN_AGY_PROFILE_B_9927` (zero Profile A marker, `tdd: false`, `grilling: false`).
+  - **Cleanup & zero mutation:** `agy conversations clean --yes <ids>` deleted both temporary conversations cleanly; `%USERPROFILE%\.gemini\config`, `%USERPROFILE%\.gemini\skills`, `%USERPROFILE%\.agents\skills`, and the fixture Git repo (`git status --porcelain == ""`) had zero mutations.
+- **Native Windows Authentication:**
+  - Silent authentication works out of the box via **Windows Credential Manager** (`LegacyGeneric:target=gemini:antigravity`) with real `USERPROFILE` and `--add-dir` — no re-login and no credential copying.
+  - Testing relocated `USERPROFILE`/`HOME` showed `/skills` still accessed Windows Credential Manager, but immediately created a full fresh `.gemini/` directory tree (migration + `builtin/` extraction) in the relocated home and risks breaking Git/SSH/tool config; preserving real `USERPROFILE` with `--add-dir` remains the required mechanism.
+- **Multi-shell compiled binary verification:** `cosplay.exe` (`harness list --json`, `inspect`) verified across PowerShell, `cmd.exe`, and Git Bash (`C:\Program Files\Git\bin\bash.exe`) with `platformVerification.status === "verified"` and zero `unverified on Windows` warnings.
+
 ---
 
 ## Claude Code (`claude`)
@@ -250,6 +279,30 @@ Known Orca quirk, not caused by Cosplay: after Ctrl-C, `orca agent list` keeps s
 - Auto memory and `~/.claude.json` are read regardless of `settingSources`: matches (auto memory loaded until disabled).
 - `CLAUDE_CONFIG_DIR` is documented (Agent SDK hosting guide) but absent from `claude --help`.
 
+### Windows Empirical Verification (`claude 2.1.339`, `win32` `x64`)
+
+**Verified on:** `2026-12-08`  
+**Installed binary:** `C:\Users\loren\.local\bin\claude.exe`, version `2.1.339 (Claude Code)` (resolved via `PATHEXT`)  
+**Platform:** Windows 11 Pro `26H2` (`10.0.26300.9974`, `x64`)  
+**Repro:** `bun run smoke:native tests/smoke/claude-native.test.ts tests/smoke/compiled-claude-native.test.ts` (opt-in `COSPLAY_NATIVE_SMOKE=1`)
+
+**Verdict on Windows:** **Go** on strict mode (Mechanism 1, identical flags to macOS).
+
+- **Native Windows Authentication:**
+  - Reuses the existing claude.ai OAuth login (`apiKeySource: "none"`) stored natively in `%USERPROFILE%\.claude\.credentials.json` + `%USERPROFILE%\.claude.json` — no separate login and no credentials read or copied by Cosplay.
+  - Empirically confirmed that relocating `USERPROFILE`/`HOME` fails immediately with exit code `1` (`Not logged in · Please run /login`), confirming Mechanism 1 (flags-only with real `USERPROFILE`) is required on Windows too.
+- **Concurrent two-Profile isolation evidence (same clean Git fixture project):**
+  - Baseline (no Cosplay flags): `92` skills (including `32` non-hidden user skills under `%USERPROFILE%\.claude\skills`, plus user plugins `render`, `understand-anything`, `anthropic-skills`).
+  - Concurrent Profile A and Profile B (tested both via `ClaudeCodeAdapter` directly and end-to-end via compiled `cosplay.exe` using `run` + `as`):
+    - `init.cwd` matched `projectRealPath`; `memory_paths` empty (`autoMemoryEnabled: false`).
+    - Each session exposed exactly `20` skills: its own namespaced Profile skill (`cosplay-profile-<name>:<skill>`), the project skill, and `18` native bundled skills (`batch`, `claude-api`, `claude-approvals`, `code-review`, `dataviz`, `debug`, `design`, `design-sync`, `doctor`, `fewer-permission-prompts`, `loop`, `plugin-authoring`, `run`, `run-skill-generator`, `schedule`, `simplify`, `update-config`, `verify`). Zero cross-profile skills, zero non-bundled user skills, and zero user plugins leaked.
+    - Deterministic transcript inspection under `%USERPROFILE%\.claude\projects\<encoded-win-path>\<session_id>.jsonl` (Windows paths encode as e.g. `C--Users-loren--cosplay-...`): Profile A contained Profile A + project `CLAUDE.md` markers and `0` hits for Profile B; Profile B contained Profile B + project `CLAUDE.md` markers and `0` hits for Profile A.
+  - Zero mutation of `%USERPROFILE%\.claude\skills`, `%USERPROFILE%\.claude\settings.json`, and the fixture Git repo (`git status --porcelain == ""`); temporary fixture transcript directories under `%USERPROFILE%\.claude\projects\` are removed in cleanup.
+- **Windows-specific observations:**
+  - Unlike macOS `/private/tmp/claude-*`, projects located under Windows `%TEMP%` (`%USERPROFILE%\AppData\Local\Temp\...`) **do** load project `CLAUDE.md` normally.
+  - Running inside Orca on Windows (`CLAUDE_CODE_PLUGIN_DIRS` and `ORCA_CLAUDE_HOOK_PLUGIN_DIR` under `%APPDATA%\orca\...`) passed hooks-only verification and carried `statusLine` cleanly without mutating user `settings.json`.
+  - Compiled `cosplay.exe` verified across **PowerShell**, **`cmd.exe`**, and **Git Bash** (`C:\Program Files\Git\bin\bash.exe`) with `harness list --json`, `inspect`, `run`, and `as` (`platformVerification.status === "verified"`, zero `unverified on Windows` warnings).
+
 ### Not verified
 
-- Linux.
+- **Linux (`linux`)**: Neither `claude` nor `agy` has been empirically verified on a Linux host yet. Both remain launchable on Linux with full fail-closed checks active, while `cosplay harness list`, `cosplay inspect`, and `cosplay doctor` emit an explicit `unverified on Linux` warning until live Linux verification is recorded here.

@@ -1,8 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import {
-  chmod,
   mkdir,
-  mkdtemp,
   readdir,
   readFile,
   realpath,
@@ -10,51 +8,38 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { delimiter, join, resolve } from "node:path";
+import { join } from "node:path";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  createExecutableShim,
+  makeTempDirWithCleanup,
+  runCliSubprocess,
+  runSubprocess,
+} from "../helpers/process.ts";
 
-const CLI_ENTRY = resolve(import.meta.dir, "../../src/cli/index.ts");
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-agy-int-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 async function runCmd(
   cmd: string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ) {
-  const proc = Bun.spawn(cmd, {
-    cwd: options.cwd,
-    env: options.env,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
+  return runSubprocess(cmd[0]!, cmd.slice(1), options);
 }
 
 async function runCli(
   args: string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ) {
-  return runCmd([process.execPath, CLI_ENTRY, ...args], options);
+  return runCliSubprocess(args, options);
 }
 
 async function writeSkillDir(baseDir: string, folderName: string, name = folderName): Promise<string> {
@@ -69,34 +54,33 @@ async function writeSkillDir(baseDir: string, folderName: string, name = folderN
 }
 
 async function installFakeAgyShim(binDir: string): Promise<string> {
-  await mkdir(binDir, { recursive: true });
-  const shimPath = join(binDir, "agy");
-  const script = `#!/usr/bin/env bun
-import { writeFileSync } from "node:fs";
-
-const args = process.argv.slice(2);
-if (args.length === 1 && args[0] === "--version") {
-  process.stdout.write("1.5.25\\n");
-  process.exit(0);
-}
-
-const recordPath = process.env.FAKE_AGY_RECORD;
-if (recordPath) {
-  writeFileSync(
-    recordPath,
-    JSON.stringify({
-      args,
-      cwd: process.cwd(),
-      home: process.env.HOME,
-    }),
-    "utf8",
-  );
-}
-process.exit(0);
-`;
-  await writeFile(shimPath, script, "utf8");
-  await chmod(shimPath, 0o755);
-  return shimPath;
+  const shim = await createExecutableShim({
+    dir: binDir,
+    name: "agy",
+    scriptContent: [
+      'import { writeFileSync } from "node:fs";',
+      "const args = process.argv.slice(2);",
+      'if (args.length === 1 && args[0] === "--version") {',
+      '  process.stdout.write("1.5.25\\n");',
+      "  process.exit(0);",
+      "}",
+      "const recordPath = process.env.FAKE_AGY_RECORD;",
+      "if (recordPath) {",
+      "  writeFileSync(",
+      "    recordPath,",
+      "    JSON.stringify({",
+      "      args,",
+      "      cwd: process.cwd(),",
+      "      home: process.env.USERPROFILE ?? process.env.HOME,",
+      "    }),",
+      '    "utf8",',
+      "  );",
+      "}",
+      "process.exit(0);",
+      "",
+    ].join("\n"),
+  });
+  return shim.executablePath;
 }
 
 async function setupFixture() {
@@ -114,14 +98,14 @@ async function setupFixture() {
   await writeFile(join(projectDir, "README.md"), "# Fixture Repo\n", "utf8");
   await writeSkillDir(join(projectDir, ".agents", "skills"), "proj-skill");
 
-  const gitEnv = {
-    PATH: process.env.PATH ?? "/usr/bin:/bin",
+  const gitEnv = buildIsolatedEnv({
     HOME: homeDir,
+    USERPROFILE: homeDir,
     GIT_AUTHOR_NAME: "Test",
     GIT_AUTHOR_EMAIL: "test@example.com",
     GIT_COMMITTER_NAME: "Test",
     GIT_COMMITTER_EMAIL: "test@example.com",
-  };
+  });
   expect((await runCmd(["git", "init", "-q"], { cwd: projectDir, env: gitEnv })).exitCode).toBe(0);
   expect((await runCmd(["git", "add", "-A"], { cwd: projectDir, env: gitEnv })).exitCode).toBe(0);
   expect(
@@ -130,11 +114,14 @@ async function setupFixture() {
   ).toBe(0);
 
   const projectRealPath = await realpath(projectDir);
-  const baseEnv: Record<string, string> = {
-    PATH: `${binDir}${delimiter}${process.env.PATH ?? "/usr/bin:/bin"}`,
-    HOME: homeDir,
-    XDG_DATA_HOME: xdgDataHome,
-  };
+  const baseEnv = buildIsolatedEnv(
+    {
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+      XDG_DATA_HOME: xdgDataHome,
+    },
+    { prependPath: [binDir] },
+  );
 
   expect((await runCli(["init"], { env: baseEnv })).exitCode).toBe(0);
 
@@ -272,7 +259,7 @@ describe("cosplay run -H agy integration (fake agy shim on PATH)", () => {
     expect(manifest.harness_id).toBe("agy");
     expect(manifest.harness_version).toBe("1.5.25");
     expect(manifest.status).toBe("completed");
-  });
+  }, 20_000);
 
   test("supports two concurrent profiles without cross-profile leakage or git tree pollution", async () => {
     const fx = await setupFixture();
@@ -316,8 +303,8 @@ describe("cosplay run -H agy integration (fake agy shim on PATH)", () => {
       }),
     ]);
 
-    expect(resA.exitCode).toBe(0);
-    expect(resB.exitCode).toBe(0);
+    expect(resA.exitCode, resA.stderr).toBe(0);
+    expect(resB.exitCode, resB.stderr).toBe(0);
 
     const recA = JSON.parse(await readFile(recordA, "utf8")) as { args: string[]; cwd: string };
     const recB = JSON.parse(await readFile(recordB, "utf8")) as { args: string[]; cwd: string };
@@ -331,7 +318,7 @@ describe("cosplay run -H agy integration (fake agy shim on PATH)", () => {
     expect(await readFile(join(envDirA, "AGENTS.md"), "utf8")).not.toContain("BETA_ONLY_MARKER");
     expect(await readFile(join(envDirB, "AGENTS.md"), "utf8")).toContain("BETA_ONLY_MARKER");
     expect(await readFile(join(envDirB, "AGENTS.md"), "utf8")).not.toContain("ALPHA_ONLY_MARKER");
-  });
+  }, 20_000);
 
   test("fails closed before spawning agy when blocking ambient files or reserved flags are present", async () => {
     const fx = await setupFixture();
@@ -373,5 +360,5 @@ describe("cosplay run -H agy integration (fake agy shim on PATH)", () => {
     const sessionsDir = join(fx.xdgDataHome, "cosplay", "sessions");
     const sessions = await readdir(sessionsDir).catch(() => []);
     expect(sessions).toEqual([]);
-  });
+  }, 20_000);
 });

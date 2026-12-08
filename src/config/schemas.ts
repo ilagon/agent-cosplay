@@ -33,8 +33,16 @@ export const CosplayConfigSchema = z.strictObject({
 
 export type CosplayConfig = z.infer<typeof CosplayConfigSchema>;
 
+export const PortableProfilePathSchema = z
+  .string()
+  .min(1, "must not be empty")
+  .refine(
+    (value) => !value.includes("\\"),
+    'must use forward slashes ("/") instead of backslashes ("\\") for cross-platform portability',
+  );
+
 export const HarnessFragmentSchema = z.strictObject({
-  config: z.string().min(1).optional(),
+  config: PortableProfilePathSchema.optional(),
 });
 
 export const ProfileConfigSchema = z.strictObject({
@@ -42,7 +50,7 @@ export const ProfileConfigSchema = z.strictObject({
   name: ProfileNameSchema,
   description: z.string().optional(),
   default_harness: z.string().min(1).optional(),
-  instructions: z.string().min(1).optional(),
+  instructions: PortableProfilePathSchema.optional(),
   skills: z.array(SkillRefSchema).default([]),
   harnesses: z.record(z.string().min(1), HarnessFragmentSchema).optional(),
 });

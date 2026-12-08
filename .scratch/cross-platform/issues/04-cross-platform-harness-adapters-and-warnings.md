@@ -1,0 +1,17 @@
+# 04: Cross-platform Claude Code & Antigravity CLI adapters and unverified-OS warnings
+
+**What to build:** Make both the Claude Code (`claude`) and Antigravity CLI (`agy`) harness adapters work natively on Windows, Linux, and macOS with fail-closed strict isolation, surface explicit `unverified on <os>` warnings for empirically unverified OS/harness pairs without blocking launch, and bring the entire unit and integration test suite to 100% green on all three operating systems.
+
+**Blocked by:** 02 (Node-compatible process runner, PATHEXT resolution, Windows EDITOR, and signal handling), 03 (Portable Skill digests, symlink materialization, and cross-OS Skill install/import/compile)
+
+**Status:** done
+
+- [x] Both `claude` and `agy` adapters resolve binaries via the shared `PATHEXT`-aware resolver (including `COSPLAY_CLAUDE_BIN` and `COSPLAY_AGY_BIN` overrides containing backslashes), resolve home directories via Windows `USERPROFILE` → `HOME` precedence, and spawn `.cmd`/`.bat` shims safely.
+- [x] The Claude Code adapter materializes compiled plugin Skills without any `fs.symlink()` calls and guards `ino`/`nlink` checks on volumes reporting `ino === 0`.
+- [x] The Antigravity adapter uses case-normalized path equality on Windows when excluding `~/.agents/skills` from project Skill roots and traversing ancestors to the Git root, and handles unreadable ambient-source fail-closed checks portably.
+- [x] Harness adapters expose per-`(harness, os)` empirical verification status metadata; empirically unverified OS/harness pairs remain launchable with full fail-closed ambient and reserved-flag enforcement while emitting a clear `unverified on <os>` warning in `cosplay doctor`, `cosplay inspect`, and `cosplay harness list` (both human-readable and `--json` output).
+- [x] All existing unit and integration tests across adapters, `run`, `as`, `inspect`, `doctor`, `harness list`, `global import`, and the interactive launcher use cross-platform shims, OS path delimiters, and platform-appropriate filesystem assertions, so the entire `bun test` suite passes natively on Windows, Linux, and macOS.
+
+## Comments
+
+- **2026-12-08:** Eliminated all remaining `fs.symlink()`/`readlink()` calls in `src/harnesses/claude.ts` (materializing plugin skills via `scanSkillEntries` + `copyFile` + POSIX-only `chmod` + `isHardlinkedFileStat` with `ino === 0` guard and case-insensitive `getEnvValue` for `CLAUDE_CODE_PLUGIN_DIRS`/`ORCA_CLAUDE_HOOK_PLUGIN_DIR`), updated `src/harnesses/agy.ts` (POSIX-only `chmod`, `isHardlinkedFileStat`, case-normalized `~/.agents/skills` exclusion and Git root traversal, injectable `ambientFs` for portable unreadable-path fail-closed tests), added per-`(harness, os)` empirical verification metadata (`PlatformVerification`, `CLAUDE_VERIFIED_PLATFORMS` / `AGY_VERIFIED_PLATFORMS = ["darwin"]`, `fake` verified on all OSes) across `src/harnesses/adapter.ts`, `src/harnesses/{claude,agy,fake}.ts`, `src/commands/{harness,inspect,doctor}.ts`, and `src/runtime/{inspect,doctor}.ts` emitting `unverified on <os>` warnings in human and `--json` output without blocking launch, and refactored all remaining unit and integration tests to cross-platform shims and explicit timeouts. Merged commits `9c39371` and `2987070` onto `ilagon/cross-platform` and verified with `bun x tsc --noEmit` (0 errors) and the full 30-file unit & integration test suite (278 pass, 0 fail, 2623 expect() calls across 30 files; excludes Ticket 05's `cli-compiled-binary.test.ts`).

@@ -1,6 +1,18 @@
 import { randomBytes } from "node:crypto";
 import { mkdir, open, readFile, rename, rm, stat } from "node:fs/promises";
 import { dirname } from "node:path";
+import { isWindowsPlatform } from "./platform.ts";
+
+const TRANSIENT_WINDOWS_LOCK_CODES = new Set(["EPERM", "EACCES", "EBUSY"]);
+
+function sleep(ms: number): Promise<void> {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+function isTransientWindowsLockError(err: unknown): boolean {
+  const code = (err as NodeJS.ErrnoException).code;
+  return isWindowsPlatform() && code !== undefined && TRANSIENT_WINDOWS_LOCK_CODES.has(code);
+}
 
 export interface FileLockOptions {
   /** How long to wait for another holder before giving up. */
@@ -51,8 +63,8 @@ async function isLockStale(lockPath: string, staleMs: number): Promise<boolean> 
     mtimeMs = (await stat(lockPath)).mtimeMs;
     raw = await readFile(lockPath, "utf8");
   } catch (err) {
-    // Vanished between attempts: not stale, just retry.
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+    // Vanished between attempts (or transiently locked by another reader/writer on Windows): retry.
+    if ((err as NodeJS.ErrnoException).code === "ENOENT" || isTransientWindowsLockError(err)) {
       return false;
     }
     throw err;
@@ -94,12 +106,12 @@ async function breakStaleLock(lockPath: string): Promise<void> {
   try {
     await rename(lockPath, aside);
   } catch (err) {
-    if ((err as NodeJS.ErrnoException).code === "ENOENT") {
+    if ((err as NodeJS.ErrnoException).code === "ENOENT" || isTransientWindowsLockError(err)) {
       return;
     }
     throw err;
   }
-  await rm(aside, { force: true }).catch(() => {});
+  await rm(aside, { force: true, maxRetries: 5, retryDelay: 20 }).catch(() => {});
 }
 
 /**
@@ -130,7 +142,7 @@ export async function withFileLock<T>(
     if (Date.now() >= deadline) {
       throw new FileLockTimeoutError(lockPath, timeoutMs);
     }
-    await Bun.sleep(retryMs);
+    await sleep(retryMs);
   }
 
   try {
@@ -139,7 +151,7 @@ export async function withFileLock<T>(
     // Only remove the lock if it is still ours (it may have been broken as stale).
     const current = await readFile(lockPath, "utf8").catch(() => "");
     if (current.includes(token)) {
-      await rm(lockPath, { force: true }).catch(() => {});
+      await rm(lockPath, { force: true, maxRetries: 5, retryDelay: 20 }).catch(() => {});
     }
   }
 }

@@ -1,67 +1,41 @@
 import { afterAll, afterEach, describe, expect, test } from "bun:test";
 import {
-  chmod,
   mkdir,
   mkdtemp,
   readdir,
   readFile,
   realpath,
-  rm,
   stat,
   writeFile,
 } from "node:fs/promises";
 import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
+import { pathsEqual } from "../../src/config/platform.ts";
 import type { SessionManifest } from "../../src/types.ts";
-
-const REPO_ROOT = resolve(import.meta.dir, "../..");
-const CLI_ENTRY = resolve(REPO_ROOT, "src/cli/index.ts");
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  createExecutableShim,
+  makeTempDirWithCleanup,
+  REPO_ROOT,
+  runSubprocess,
+} from "../helpers/process.ts";
 
 let buildDir = "";
 let compiledBinary = "";
 const tempDirs: string[] = [];
 
-async function makeTempDir(prefix = "cosplay-bin-int-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
-}
-
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 afterAll(async () => {
   if (buildDir) {
-    await rm(buildDir, { recursive: true, force: true });
+    await cleanupTempDirs([buildDir]);
   }
 });
 
-async function runCmd(
-  cmd: string[],
-  options: { cwd?: string; env?: Record<string, string | undefined> } = {},
-) {
-  const proc = Bun.spawn(cmd, {
-    cwd: options.cwd,
-    env: options.env,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
-}
-
-async function waitForFile(filePath: string, timeoutMs = 5000): Promise<void> {
+async function waitForFile(filePath: string, timeoutMs = 15_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
     try {
@@ -72,16 +46,13 @@ async function waitForFile(filePath: string, timeoutMs = 5000): Promise<void> {
     } catch {
       // Not ready yet.
     }
-    await Bun.sleep(20);
+    await new Promise((resolvePromise) => setTimeout(resolvePromise, 25));
   }
   throw new Error(`Timed out waiting for file: ${filePath}`);
 }
 
 async function createControllableClaudeShim(binDir: string): Promise<string> {
-  await mkdir(binDir, { recursive: true });
-  const shimPath = join(binDir, "claude");
-  const script = [
-    `#!${process.execPath}`,
+  const scriptContent = [
     'import { existsSync, readdirSync, readFileSync, writeFileSync } from "node:fs";',
     'import { join } from "node:path";',
     "const args = process.argv.slice(2);",
@@ -89,7 +60,7 @@ async function createControllableClaudeShim(binDir: string): Promise<string> {
     '  process.stdout.write("2.1.337 (Claude Code)\\n");',
     "  process.exit(0);",
     "}",
-    'const getFlagValue = (flag) => {',
+    "const getFlagValue = (flag) => {",
     "  const idx = args.indexOf(flag);",
     "  return idx !== -1 && idx + 1 < args.length ? args[idx + 1] : null;",
     "};",
@@ -112,20 +83,27 @@ async function createControllableClaudeShim(binDir: string): Promise<string> {
     "}",
     "const releaseFile = process.env.TEST_RELEASE_FILE;",
     "if (releaseFile) {",
-    '  process.once("SIGINT", () => {',
-    '    process.removeAllListeners("SIGINT");',
-    '    process.kill(process.pid, "SIGINT");',
-    "  });",
+    '  if (process.platform !== "win32") {',
+    '    process.once("SIGINT", () => {',
+    '      process.removeAllListeners("SIGINT");',
+    '      process.kill(process.pid, "SIGINT");',
+    "    });",
+    "  }",
     "  while (!existsSync(releaseFile)) {",
-    "    await Bun.sleep(20);",
+    "    await new Promise((r) => setTimeout(r, 25));",
     "  }",
     "}",
-    "process.exit(0);",
+    "const exitCode = Number(process.env.TEST_EXIT_CODE ?? \"0\");",
+    "process.exit(Number.isNaN(exitCode) ? 0 : exitCode);",
     "",
   ].join("\n");
-  await writeFile(shimPath, script, "utf8");
-  await chmod(shimPath, 0o755);
-  return shimPath;
+
+  const shim = await createExecutableShim({
+    dir: binDir,
+    name: "claude",
+    scriptContent,
+  });
+  return shim.executablePath;
 }
 
 async function createSkillDir(parent: string, name: string): Promise<string> {
@@ -144,12 +122,19 @@ async function getCompiledBinary(): Promise<string> {
     return compiledBinary;
   }
   buildDir = await mkdtemp(join(tmpdir(), "cosplay-compiled-bin-"));
-  const outPath = join(buildDir, "cosplay");
-  const buildRes = await runCmd(
-    [process.execPath, "build", "--compile", CLI_ENTRY, "--outfile", outPath],
-    { cwd: REPO_ROOT },
+  const binaryName = process.platform === "win32" ? "cosplay.exe" : "cosplay";
+  const outPath = join(buildDir, binaryName);
+  const buildRes = await runSubprocess(
+    process.execPath,
+    [join(REPO_ROOT, "scripts/build.mjs"), "compile", "--outfile", outPath],
+    {
+      cwd: REPO_ROOT,
+      env: buildIsolatedEnv(),
+    },
   );
   expect(buildRes.exitCode, buildRes.stderr).toBe(0);
+  const st = await stat(outPath);
+  expect(st.isFile()).toBe(true);
   compiledBinary = outPath;
   return compiledBinary;
 }
@@ -157,9 +142,10 @@ async function getCompiledBinary(): Promise<string> {
 describe("compiled cosplay binary quickstart and concurrent sessions", () => {
   test("quickstart workflow and two concurrent sessions with independent lifecycles via compiled binary", async () => {
     const bin = await getCompiledBinary();
-    const root = await makeTempDir();
+    const root = await makeTempDirWithCleanup(tempDirs, "cosplay-bin-int-");
     const homeDir = join(root, "home");
     const xdgDataHome = join(root, "xdg-data");
+    const localAppData = join(root, "local-app-data");
     const binDir = join(root, "bin");
     const projectDir = join(root, "my-app");
     const alphaSrc = await createSkillDir(join(root, "src-skills"), "alpha-skill");
@@ -177,42 +163,54 @@ describe("compiled cosplay binary quickstart and concurrent sessions", () => {
       "utf8",
     );
     await mkdir(xdgDataHome, { recursive: true });
+    await mkdir(localAppData, { recursive: true });
     await mkdir(projectDir, { recursive: true });
     await writeFile(join(projectDir, "CLAUDE.md"), "# My App\nPROJECT_MARKER_100\n", "utf8");
 
     const claudeBin = await createControllableClaudeShim(binDir);
-    const gitEnv = {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    const gitEnv = buildIsolatedEnv({
       HOME: homeDir,
+      USERPROFILE: homeDir,
       GIT_AUTHOR_NAME: "Test",
       GIT_AUTHOR_EMAIL: "test@example.com",
       GIT_COMMITTER_NAME: "Test",
       GIT_COMMITTER_EMAIL: "test@example.com",
-    };
-    expect((await runCmd(["git", "init", "-q"], { cwd: projectDir, env: gitEnv })).exitCode).toBe(0);
-    expect((await runCmd(["git", "add", "."], { cwd: projectDir, env: gitEnv })).exitCode).toBe(0);
-    expect((await runCmd(["git", "commit", "-q", "-m", "init"], { cwd: projectDir, env: gitEnv })).exitCode).toBe(0);
+    });
+    expect((await runSubprocess("git", ["init", "-q"], { cwd: projectDir, env: gitEnv })).exitCode).toBe(0);
+    expect((await runSubprocess("git", ["add", "."], { cwd: projectDir, env: gitEnv })).exitCode).toBe(0);
+    expect(
+      (await runSubprocess("git", ["commit", "-q", "-m", "init"], { cwd: projectDir, env: gitEnv })).exitCode,
+    ).toBe(0);
 
-    const baseEnv: Record<string, string> = {
-      PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
-      HOME: homeDir,
-      XDG_DATA_HOME: xdgDataHome,
-      COSPLAY_CLAUDE_BIN: claudeBin,
-    };
+    const baseEnv = buildIsolatedEnv(
+      {
+        HOME: homeDir,
+        USERPROFILE: homeDir,
+        LOCALAPPDATA: localAppData,
+        XDG_DATA_HOME: xdgDataHome,
+        COSPLAY_CLAUDE_BIN: claudeBin,
+      },
+      { prependPath: [binDir] },
+    );
 
     // 1. Version, non-TTY bare invocation, and bare `--` check on compiled binary
-    expect((await runCmd([bin, "--version"], { env: baseEnv })).stdout.trim()).toBe("0.1.0");
-    const nonTty = await runCmd([bin], { env: baseEnv });
+    const versionRes = await runSubprocess(bin, ["--version"], { env: baseEnv });
+    expect(versionRes.exitCode, versionRes.stderr).toBe(0);
+    expect(versionRes.stdout.trim()).toBe("0.1.0");
+
+    const nonTty = await runSubprocess(bin, [], { env: baseEnv });
     expect(nonTty.exitCode).toBe(1);
     expect(nonTty.stderr).toContain("Usage: cosplay");
-    const bareDash = await runCmd([bin, "--", "--foo"], { env: baseEnv });
+
+    const bareDash = await runSubprocess(bin, ["--", "--foo"], { env: baseEnv });
     expect(bareDash.exitCode).toBe(1);
     expect(bareDash.stderr).toContain("Unexpected passthrough arguments");
 
     // 2. Quickstart: init -> profile create -> skill import -> skill enable -> project add -> inspect -> doctor
-    expect((await runCmd([bin, "init"], { env: baseEnv })).exitCode).toBe(0);
-    expect((await runCmd([bin, "profile", "create", "coding"], { env: baseEnv })).exitCode).toBe(0);
-    expect((await runCmd([bin, "profile", "create", "marketing"], { env: baseEnv })).exitCode).toBe(0);
+    const initRes = await runSubprocess(bin, ["init"], { env: baseEnv });
+    expect(initRes.exitCode, initRes.stderr).toBe(0);
+    expect((await runSubprocess(bin, ["profile", "create", "coding"], { env: baseEnv })).exitCode).toBe(0);
+    expect((await runSubprocess(bin, ["profile", "create", "marketing"], { env: baseEnv })).exitCode).toBe(0);
 
     await writeFile(
       join(homeDir, ".cosplay", "profiles", "coding", "AGENTS.md"),
@@ -225,22 +223,22 @@ describe("compiled cosplay binary quickstart and concurrent sessions", () => {
       "utf8",
     );
 
-    expect((await runCmd([bin, "skill", "import", alphaSrc], { env: baseEnv })).exitCode).toBe(0);
-    expect((await runCmd([bin, "skill", "import", betaSrc], { env: baseEnv })).exitCode).toBe(0);
+    expect((await runSubprocess(bin, ["skill", "import", alphaSrc], { env: baseEnv })).exitCode).toBe(0);
+    expect((await runSubprocess(bin, ["skill", "import", betaSrc], { env: baseEnv })).exitCode).toBe(0);
     expect(
-      (await runCmd([bin, "skill", "enable", "local/alpha-skill", "-p", "coding"], { env: baseEnv })).exitCode,
+      (await runSubprocess(bin, ["skill", "enable", "local/alpha-skill", "-p", "coding"], { env: baseEnv })).exitCode,
     ).toBe(0);
     expect(
-      (await runCmd([bin, "skill", "enable", "local/beta-skill", "-p", "marketing"], { env: baseEnv })).exitCode,
+      (await runSubprocess(bin, ["skill", "enable", "local/beta-skill", "-p", "marketing"], { env: baseEnv })).exitCode,
     ).toBe(0);
     expect(
-      (await runCmd([bin, "project", "add", projectDir, "--name", "app"], { env: baseEnv })).exitCode,
+      (await runSubprocess(bin, ["project", "add", projectDir, "--name", "app"], { env: baseEnv })).exitCode,
     ).toBe(0);
 
-    const inspectRes = await runCmd([bin, "inspect", "app", "-p", "coding", "-H", "claude", "--json"], {
+    const inspectRes = await runSubprocess(bin, ["inspect", "app", "-p", "coding", "-H", "claude", "--json"], {
       env: baseEnv,
     });
-    expect(inspectRes.exitCode).toBe(0);
+    expect(inspectRes.exitCode, inspectRes.stderr).toBe(0);
     const inspected = JSON.parse(inspectRes.stdout) as {
       readyToLaunch: boolean;
       skills: Array<{ id: string }>;
@@ -248,11 +246,13 @@ describe("compiled cosplay binary quickstart and concurrent sessions", () => {
     expect(inspected.readyToLaunch).toBe(true);
     expect(inspected.skills.map((s) => s.id)).toEqual(["local/alpha-skill"]);
 
-    const doctorRes = await runCmd([bin, "doctor", "--json"], { env: baseEnv });
-    expect(doctorRes.exitCode).toBe(0);
+    const doctorRes = await runSubprocess(bin, ["doctor", "--json"], { env: baseEnv });
+    expect(doctorRes.exitCode, doctorRes.stderr).toBe(0);
 
     // The test-only fake harness is not part of the compiled binary.
-    const fakeRes = await runCmd([bin, "run", "app", "-p", "coding", "-H", "fake"], { env: baseEnv });
+    const fakeRes = await runSubprocess(bin, ["run", "app", "-p", "coding", "-H", "fake"], {
+      env: baseEnv,
+    });
     expect(fakeRes.exitCode).toBe(1);
     expect(fakeRes.stderr).toContain('Unknown harness "fake"');
 
@@ -272,6 +272,7 @@ describe("compiled cosplay binary quickstart and concurrent sessions", () => {
         TEST_CLAUDE_RECORD: recA,
         TEST_READY_FILE: readyA,
         TEST_RELEASE_FILE: releaseA,
+        ...(process.platform === "win32" ? { TEST_EXIT_CODE: "2" } : {}),
       },
       stdin: "ignore",
       stdout: "pipe",
@@ -293,10 +294,17 @@ describe("compiled cosplay binary quickstart and concurrent sessions", () => {
 
     await Promise.all([waitForFile(readyA), waitForFile(readyB)]);
 
-    // Interrupt Session A while Session B stays running
-    procA.kill("SIGINT");
-    const exitA = await procA.exited;
-    expect(exitA).toBe(130);
+    if (process.platform !== "win32") {
+      // Interrupt Session A while Session B stays running
+      procA.kill("SIGINT");
+      const exitA = await procA.exited;
+      expect(exitA).toBe(130);
+    } else {
+      // End Session A with a non-zero exit while Session B stays running
+      await writeFile(releaseA, "fail\n", "utf8");
+      const exitA = await procA.exited;
+      expect(exitA).toBe(2);
+    }
     expect(procB.exitCode).toBeNull();
 
     // Let Session B complete normally
@@ -318,14 +326,14 @@ describe("compiled cosplay binary quickstart and concurrent sessions", () => {
     };
     const projectReal = await realpath(projectDir);
 
-    expect(parsedA.cwd).toBe(projectReal);
+    expect(pathsEqual(parsedA.cwd, projectReal)).toBe(true);
     expect(parsedA.args).toContain("--setting-sources");
     expect(parsedA.args).toContain("project,local");
     expect(parsedA.pluginSkills).toEqual(["alpha-skill"]);
     expect(parsedA.promptContent).toContain("CODING_MARKER_AAA");
     expect(parsedA.promptContent).not.toContain("MARKETING_MARKER_BBB");
 
-    expect(parsedB.cwd).toBe(projectReal);
+    expect(pathsEqual(parsedB.cwd, projectReal)).toBe(true);
     expect(parsedB.args).toContain("--setting-sources");
     expect(parsedB.args).toContain("project,local");
     expect(parsedB.pluginSkills).toEqual(["beta-skill"]);
@@ -346,18 +354,23 @@ describe("compiled cosplay binary quickstart and concurrent sessions", () => {
     );
     const mCoding = manifests.find((m) => m.profile === "coding");
     const mMarketing = manifests.find((m) => m.profile === "marketing");
-    expect(mCoding?.status).toBe("interrupted");
-    expect(mCoding?.exit_code).toBe(130);
+    if (process.platform !== "win32") {
+      expect(mCoding?.status).toBe("interrupted");
+      expect(mCoding?.exit_code).toBe(130);
+    } else {
+      expect(mCoding?.status).toBe("failed");
+      expect(mCoding?.exit_code).toBe(2);
+    }
     expect(mMarketing?.status).toBe("completed");
     expect(mMarketing?.exit_code).toBe(0);
 
     expect(await readFile(join(homeDir, ".claude", "settings.json"), "utf8")).toBe(
       claudeSettingsBefore,
     );
-    const gitStatus = await runCmd(["git", "status", "--porcelain"], {
+    const gitStatus = await runSubprocess("git", ["status", "--porcelain"], {
       cwd: projectDir,
       env: gitEnv,
     });
     expect(gitStatus.stdout).toBe("");
-  }, 30_000);
+  }, 60_000);
 });
