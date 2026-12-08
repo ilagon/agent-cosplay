@@ -1,8 +1,10 @@
 import { describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { homedir } from "node:os";
+import { spawn } from "node:child_process";
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { isWindowsPlatform, pathsEqual, resolveHomeDir } from "../../src/config/platform.ts";
 import { ClaudeCodeAdapter } from "../../src/harnesses/claude.ts";
+import { resolveExecutable, runCapturedProcess } from "../../src/runtime/process.ts";
 import type { SessionManifest } from "../../src/types.ts";
 
 const SMOKE_ENABLED = process.env.COSPLAY_NATIVE_SMOKE === "1";
@@ -33,16 +35,20 @@ function buildCleanNativeEnv(realHome: string): Record<string, string> {
     if (value === undefined) {
       continue;
     }
+    const upper = key.toUpperCase();
     if (
-      key === "CLAUDECODE" ||
-      key === "CLAUDE_PID" ||
-      key === "CLAUDE_TMPDIR" ||
-      key === "CLAUDE_EFFORT" ||
-      (key.startsWith("CLAUDE_CODE_") && key !== "CLAUDE_CODE_PLUGIN_DIRS")
+      upper === "CLAUDECODE" ||
+      upper === "CLAUDE_PID" ||
+      upper === "CLAUDE_TMPDIR" ||
+      upper === "CLAUDE_EFFORT" ||
+      (upper.startsWith("CLAUDE_CODE_") && upper !== "CLAUDE_CODE_PLUGIN_DIRS")
     ) {
       continue;
     }
     env[key] = value;
+  }
+  if (isWindowsPlatform()) {
+    env.USERPROFILE = realHome;
   }
   env.HOME = realHome;
   return env;
@@ -76,28 +82,67 @@ async function findTranscriptBySessionId(
 }
 
 async function runCmd(cmd: string[], cwd: string, env: Record<string, string>) {
-  const proc = Bun.spawn(cmd, {
-    cwd,
-    env,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
+  return runCapturedProcess(cmd[0]!, cmd.slice(1), { cwd, env });
+}
+
+function runCmdExeCommand(
+  commandLine: string,
+  cwd: string,
+  env: Record<string, string>,
+): Promise<{ stdout: string; stderr: string; exitCode: number }> {
+  return new Promise((resolvePromise, rejectPromise) => {
+    const comspec = env.COMSPEC ?? env.ComSpec ?? "cmd.exe";
+    const child = spawn(comspec, ["/d", "/s", "/c", `"${commandLine}"`], {
+      cwd,
+      env,
+      stdio: ["ignore", "pipe", "pipe"],
+      shell: false,
+      windowsVerbatimArguments: true,
+    });
+    const out: Buffer[] = [];
+    const err: Buffer[] = [];
+    child.stdout?.on("data", (chunk: Buffer | string) => {
+      out.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+    });
+    child.stderr?.on("data", (chunk: Buffer | string) => {
+      err.push(typeof chunk === "string" ? Buffer.from(chunk, "utf8") : chunk);
+    });
+    child.on("error", rejectPromise);
+    child.on("close", (code) => {
+      resolvePromise({
+        stdout: Buffer.concat(out).toString("utf8"),
+        stderr: Buffer.concat(err).toString("utf8"),
+        exitCode: code ?? 1,
+      });
+    });
   });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
+}
+
+async function resolveGitBashExecutable(env: Record<string, string>): Promise<string | null> {
+  const candidates = [
+    "C:\\Program Files\\Git\\bin\\bash.exe",
+    "C:\\Program Files\\Git\\usr\\bin\\bash.exe",
+    "C:\\Program Files (x86)\\Git\\bin\\bash.exe",
+  ];
+  for (const candidate of candidates) {
+    try {
+      const st = await lstat(candidate);
+      if (st.isFile()) {
+        return candidate;
+      }
+    } catch {
+      // Try next candidate.
+    }
+  }
+  return resolveExecutable("bash", { env });
 }
 
 describe("Compiled binary native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)", () => {
   test.skipIf(!SMOKE_ENABLED)(
     "runs quickstart and two concurrent sessions via compiled `cosplay` binary against real claude (AC07, AC11, AC14)",
     async () => {
-      const realHome =
-        process.env.HOME && process.env.HOME.trim().length > 0 ? process.env.HOME : homedir();
-      // Fixture MUST live under $HOME because Claude Code skips project CLAUDE.md under /private/tmp/claude-*.
+      const realHome = resolveHomeDir(process.env);
+      // Fixture lives under real home (macOS Claude Code skips project CLAUDE.md under /private/tmp/claude-*).
       const fixtureRoot = await mkdtemp(join(realHome, ".cosplay-compiled-smoke-"));
       const transcriptProjectDirsToClean = new Set<string>();
 
@@ -107,8 +152,12 @@ describe("Compiled binary native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)"
         const installation = await adapter.detect(nativeEnv);
         expect(installation).not.toBeNull();
 
-        // Build compiled binary into fixtureRoot/bin/cosplay
-        const compiledBin = join(fixtureRoot, "bin", "cosplay");
+        // Build compiled binary into fixtureRoot/bin/cosplay(.exe)
+        const compiledBin = join(
+          fixtureRoot,
+          "bin",
+          isWindowsPlatform() ? "cosplay.exe" : "cosplay",
+        );
         await mkdir(dirname(compiledBin), { recursive: true });
         const buildRes = await runCmd(
           [process.execPath, "build", "--compile", CLI_ENTRY, "--outfile", compiledBin],
@@ -118,13 +167,13 @@ describe("Compiled binary native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)"
         expect(buildRes.exitCode, buildRes.stderr).toBe(0);
 
         const configDir = join(fixtureRoot, "cosplay-config");
-        const xdgDataHome = join(fixtureRoot, "xdg-data");
-        await mkdir(xdgDataHome, { recursive: true });
+        const dataDir = join(fixtureRoot, "cosplay-data");
+        await mkdir(dataDir, { recursive: true });
 
         const cliEnv: Record<string, string> = {
           ...nativeEnv,
           COSPLAY_CONFIG_DIR: configDir,
-          XDG_DATA_HOME: xdgDataHome,
+          COSPLAY_DATA_DIR: dataDir,
         };
 
         // Snapshot user's real ~/.claude/skills and ~/.claude/settings.json to assert zero global mutation
@@ -232,11 +281,21 @@ describe("Compiled binary native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)"
         const bundledSkillNames = new Set([
           "batch",
           "claude-api",
+          "claude-approvals",
           "code-review",
+          "dataviz",
           "debug",
+          "design",
+          "design-sync",
+          "doctor",
+          "fewer-permission-prompts",
           "keybindings-help",
           "loop",
+          "plugin-authoring",
           "remember",
+          "run",
+          "run-skill-generator",
+          "schedule",
           "simplify",
           "update-config",
           "verify",
@@ -295,8 +354,8 @@ describe("Compiled binary native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)"
         const initB = parseInitEvent(runB.stdout);
         expect(initA).not.toBeNull();
         expect(initB).not.toBeNull();
-        expect(initA?.cwd).toBe(projectRealPath);
-        expect(initB?.cwd).toBe(projectRealPath);
+        expect(pathsEqual(initA?.cwd ?? "", projectRealPath)).toBe(true);
+        expect(pathsEqual(initB?.cwd ?? "", projectRealPath)).toBe(true);
         expect(initA?.memory_paths ?? []).toEqual([]);
         expect(initB?.memory_paths ?? []).toEqual([]);
 
@@ -326,10 +385,10 @@ describe("Compiled binary native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)"
         const transcriptPathB = initB?.session_id
           ? await findTranscriptBySessionId(claudeProjectsDir, initB.session_id)
           : null;
-        if (transcriptPathA && transcriptPathA.includes("cosplay-compiled-smoke-")) {
+        if (transcriptPathA && transcriptPathA.toLowerCase().includes("cosplay-compiled-smoke-")) {
           transcriptProjectDirsToClean.add(dirname(transcriptPathA));
         }
-        if (transcriptPathB && transcriptPathB.includes("cosplay-compiled-smoke-")) {
+        if (transcriptPathB && transcriptPathB.toLowerCase().includes("cosplay-compiled-smoke-")) {
           transcriptProjectDirsToClean.add(dirname(transcriptPathB));
         }
 
@@ -345,7 +404,7 @@ describe("Compiled binary native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)"
         expect(transcriptTextB).not.toContain(PROFILE_A_MARKER);
 
         // Verify independent session manifests
-        const sessionsDir = join(xdgDataHome, "cosplay", "sessions");
+        const sessionsDir = join(dataDir, "sessions");
         const sessionIds = await readdir(sessionsDir);
         expect(sessionIds).toHaveLength(2);
         const manifests = await Promise.all(
@@ -360,7 +419,7 @@ describe("Compiled binary native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)"
         for (const m of manifests) {
           expect(m.status).toBe("completed");
           expect(m.exit_code).toBe(0);
-          expect(m.project_real_path).toBe(projectRealPath);
+          expect(pathsEqual(m.project_real_path, projectRealPath)).toBe(true);
         }
 
         // Verify zero global ~/.claude mutation and clean git status
@@ -376,10 +435,150 @@ describe("Compiled binary native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)"
         expect(gitStatus.exitCode).toBe(0);
         expect(gitStatus.stdout).toBe("");
       } finally {
-        await rm(fixtureRoot, { recursive: true, force: true });
+        await rm(fixtureRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
         for (const dirToClean of transcriptProjectDirsToClean) {
-          await rm(dirToClean, { recursive: true, force: true });
+          await rm(dirToClean, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
         }
+      }
+    },
+    120_000,
+  );
+
+  test.skipIf(!SMOKE_ENABLED || !isWindowsPlatform())(
+    "executes compiled cosplay.exe cleanly from PowerShell, cmd.exe, and Git Bash without mutating host config",
+    async () => {
+      const realHome = resolveHomeDir(process.env);
+      const fixtureRoot = await mkdtemp(join(realHome, ".cosplay-win-shells-smoke-"));
+
+      try {
+        const nativeEnv = buildCleanNativeEnv(realHome);
+        const compiledBin = join(fixtureRoot, "bin", "cosplay.exe");
+        await mkdir(dirname(compiledBin), { recursive: true });
+        const buildRes = await runCmd(
+          [process.execPath, "build", "--compile", CLI_ENTRY, "--outfile", compiledBin],
+          REPO_ROOT,
+          nativeEnv,
+        );
+        expect(buildRes.exitCode, buildRes.stderr).toBe(0);
+
+        const configDir = join(fixtureRoot, "cosplay-config");
+        const dataDir = join(fixtureRoot, "cosplay-data");
+        const projectDir = join(fixtureRoot, "proj");
+        await mkdir(dataDir, { recursive: true });
+        await mkdir(projectDir, { recursive: true });
+
+        const cliEnv: Record<string, string> = {
+          ...nativeEnv,
+          COSPLAY_CONFIG_DIR: configDir,
+          COSPLAY_DATA_DIR: dataDir,
+        };
+
+        const claudeSkillsBefore = await readdir(join(realHome, ".claude", "skills")).catch(() => []);
+        const geminiConfigBefore = await readdir(join(realHome, ".gemini", "config")).catch(() => []);
+
+        expect((await runCmd([compiledBin, "init"], fixtureRoot, cliEnv)).exitCode).toBe(0);
+        expect(
+          (await runCmd([compiledBin, "profile", "create", "shell-check"], fixtureRoot, cliEnv))
+            .exitCode,
+        ).toBe(0);
+
+        const assertHarnessList = (stdout: string, shellLabel: string) => {
+          const parsed = JSON.parse(stdout) as Array<{
+            id: string;
+            installed: boolean;
+            strictIsolation: boolean;
+            warning: string | null;
+            platformVerification: { platform: string; status: string } | null;
+          }>;
+          const claude = parsed.find((h) => h.id === "claude");
+          const agy = parsed.find((h) => h.id === "agy");
+          expect(claude?.installed, `${shellLabel}: claude installed`).toBe(true);
+          expect(claude?.platformVerification?.status, `${shellLabel}: claude verified`).toBe(
+            "verified",
+          );
+          expect(claude?.warning, `${shellLabel}: claude warning`).toBeNull();
+          expect(agy?.installed, `${shellLabel}: agy installed`).toBe(true);
+          expect(agy?.platformVerification?.status, `${shellLabel}: agy verified`).toBe("verified");
+          expect(agy?.warning, `${shellLabel}: agy warning`).toBeNull();
+        };
+
+        // 1. PowerShell
+        const psHarness = await runCmd(
+          [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            `& '${compiledBin}' harness list --json`,
+          ],
+          fixtureRoot,
+          cliEnv,
+        );
+        expect(psHarness.exitCode, psHarness.stderr).toBe(0);
+        assertHarnessList(psHarness.stdout, "PowerShell");
+
+        const psInspect = await runCmd(
+          [
+            "powershell.exe",
+            "-NoProfile",
+            "-NonInteractive",
+            "-Command",
+            `& '${compiledBin}' inspect '${projectDir}' -p shell-check -H claude --json`,
+          ],
+          fixtureRoot,
+          cliEnv,
+        );
+        expect(psInspect.exitCode, psInspect.stderr).toBe(0);
+        expect(JSON.parse(psInspect.stdout).readyToLaunch).toBe(true);
+
+        // 2. cmd.exe
+        const cmdHarness = await runCmdExeCommand(
+          `"${compiledBin}" harness list --json`,
+          fixtureRoot,
+          cliEnv,
+        );
+        expect(cmdHarness.exitCode, cmdHarness.stderr).toBe(0);
+        assertHarnessList(cmdHarness.stdout, "cmd.exe");
+
+        const cmdInspect = await runCmdExeCommand(
+          `"${compiledBin}" inspect "${projectDir}" -p shell-check -H claude --json`,
+          fixtureRoot,
+          cliEnv,
+        );
+        expect(cmdInspect.exitCode, cmdInspect.stderr).toBe(0);
+        expect(JSON.parse(cmdInspect.stdout).readyToLaunch).toBe(true);
+
+        // 3. Git Bash
+        const gitBash = await resolveGitBashExecutable(cliEnv);
+        expect(gitBash).not.toBeNull();
+        const binPosix = compiledBin.replaceAll("\\", "/");
+        const projPosix = projectDir.replaceAll("\\", "/");
+
+        const bashHarness = await runCmd(
+          [gitBash!, "-c", `"${binPosix}" harness list --json`],
+          fixtureRoot,
+          cliEnv,
+        );
+        expect(bashHarness.exitCode, bashHarness.stderr).toBe(0);
+        assertHarnessList(bashHarness.stdout, "Git Bash");
+
+        const bashInspect = await runCmd(
+          [gitBash!, "-c", `"${binPosix}" inspect "${projPosix}" -p shell-check -H claude --json`],
+          fixtureRoot,
+          cliEnv,
+        );
+        expect(bashInspect.exitCode, bashInspect.stderr).toBe(0);
+        expect(JSON.parse(bashInspect.stdout).readyToLaunch).toBe(true);
+
+        // Verify zero mutation of host global directories
+        expect(await readdir(join(realHome, ".claude", "skills")).catch(() => [])).toEqual(
+          claudeSkillsBefore,
+        );
+        expect(await readdir(join(realHome, ".gemini", "config")).catch(() => [])).toEqual(
+          geminiConfigBefore,
+        );
+      } finally {
+        await rm(fixtureRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
       }
     },
     120_000,

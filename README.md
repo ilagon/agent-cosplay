@@ -380,11 +380,11 @@ All config files are strictly validated. Unknown keys are errors, and profile na
 
 ## Supported Harnesses
 
-| Harness | Status (macOS `arm64`) | Linux | Auth |
-| --- | --- | --- | --- |
-| Claude Code (`claude`) | **Go**: strict isolation verified on `2.1.332` / `2.1.337` | Unverified | Shared native OAuth |
-| Antigravity CLI (`agy`) | **Conditional Go**: fail-closed, verified on `1.5.25` | Unverified | Shared native macOS Keychain |
-| Codex (`codex`) | Deferred in v0.1 | Deferred | n/a |
+| Harness | macOS (`arm64`) | Windows (`x64`) | Linux | Auth |
+| --- | --- | --- | --- | --- |
+| Claude Code (`claude`) | **Go**: verified on `2.1.332` / `2.1.337` | **Go**: verified on `2.1.339` | Unverified (warning-only; fail-closed checks active) | Shared native OAuth |
+| Antigravity CLI (`agy`) | **Conditional Go**: fail-closed, verified on `1.5.25` | **Conditional Go**: fail-closed, verified on `1.5.26` | Unverified (warning-only; fail-closed checks active) | Shared native Keychain / Windows Credential Manager |
+| Codex (`codex`) | Deferred in v0.1 | Deferred in v0.1 | Deferred | n/a |
 
 See [docs/harness-compatibility.md](docs/harness-compatibility.md) for the evidence behind each verdict and for known limitations (for example, Antigravity's static denylist on native resume).
 

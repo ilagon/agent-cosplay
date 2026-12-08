@@ -1,11 +1,14 @@
 import { afterEach, describe, expect, test } from "bun:test";
 import { lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
-import { homedir, tmpdir } from "node:os";
+import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LoadedProfile } from "../../src/config/load.ts";
+import { isWindowsPlatform, resolveHomeDir } from "../../src/config/platform.ts";
 import type { LaunchContext } from "../../src/harnesses/adapter.ts";
 import { AntigravityAdapter } from "../../src/harnesses/agy.ts";
 import type { CompiledEnvironment } from "../../src/runtime/compiler.ts";
+import { runCapturedProcess } from "../../src/runtime/process.ts";
+import type { EnvMap } from "../../src/types.ts";
 
 const RUN_NATIVE_SMOKE = process.env.COSPLAY_NATIVE_SMOKE === "1";
 const tempDirs: string[] = [];
@@ -20,34 +23,33 @@ afterEach(async () => {
   while (tempDirs.length > 0) {
     const dir = tempDirs.pop();
     if (dir) {
-      await rm(dir, { recursive: true, force: true });
+      await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
     }
   }
 });
+
+function buildCleanNativeEnv(hostHome: string): Record<string, string> {
+  const env: Record<string, string> = {};
+  for (const [key, value] of Object.entries(process.env)) {
+    if (value !== undefined) {
+      env[key] = value;
+    }
+  }
+  if (isWindowsPlatform()) {
+    env.USERPROFILE = hostHome;
+  }
+  env.HOME = hostHome;
+  return env;
+}
 
 async function runCmd(
   cmd: readonly string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ) {
-  const cleanEnv: Record<string, string> = {};
-  for (const [k, v] of Object.entries(options.env ?? process.env)) {
-    if (v !== undefined) {
-      cleanEnv[k] = v;
-    }
-  }
-  const proc = Bun.spawn([...cmd], {
+  return runCapturedProcess(cmd[0]!, cmd.slice(1), {
     cwd: options.cwd,
-    env: cleanEnv,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
+    env: options.env ?? process.env,
   });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
 }
 
 async function writeSkillDir(baseDir: string, folderName: string): Promise<string> {
@@ -90,6 +92,7 @@ function makeSmokeLaunchContext(input: {
   instructionsFile: string;
   skillName: string;
   skillPath: string;
+  env: EnvMap;
 }): LaunchContext {
   const profile: LoadedProfile = {
     name: input.profileName,
@@ -140,7 +143,7 @@ function makeSmokeLaunchContext(input: {
     skillsDir: environment.skillsDir,
     skills,
     nativeArgs: ["-p", "/skills", "--output-format", "json"],
-    env: process.env,
+    env: input.env,
   };
 }
 
@@ -148,16 +151,26 @@ describe("Antigravity CLI native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)"
   test.skipIf(!RUN_NATIVE_SMOKE)(
     "verifies fail-closed host check and two-concurrent-profile isolation against real agy without mutating $HOME (AC06, AC07, AC08, AC11, AC14)",
     async () => {
+      const hostHome = resolveHomeDir(process.env);
+      const nativeEnv = buildCleanNativeEnv(hostHome);
       const adapter = new AntigravityAdapter();
-      const installation = await adapter.detect(process.env);
+      const installation = await adapter.detect(nativeEnv);
       expect(installation).not.toBeNull();
       expect(installation?.id).toBe("agy");
 
-      const hostHome = process.env.HOME && process.env.HOME.trim().length > 0 ? process.env.HOME : homedir();
-      const sharedConfigDir = join(hostHome, ".gemini", "config");
-      const mtimesBefore = await snapshotDirMtimes(sharedConfigDir);
+      const caps = await adapter.capabilities(installation!, nativeEnv);
+      expect(caps.strictIsolation).toBe(true);
 
-      // Build disposable clean Git fixture project under tmpdir (never touches $HOME)
+      const sharedConfigDir = join(hostHome, ".gemini", "config");
+      const geminiSkillsDir = join(hostHome, ".gemini", "skills");
+      const agentsSkillsDir = join(hostHome, ".agents", "skills");
+      const [mtimesBefore, geminiSkillsBefore, agentsSkillsBefore] = await Promise.all([
+        snapshotDirMtimes(sharedConfigDir),
+        snapshotDirMtimes(geminiSkillsDir),
+        snapshotDirMtimes(agentsSkillsDir),
+      ]);
+
+      // Build disposable clean Git fixture project under tmpdir (never touches host home)
       const root = await makeTempDir();
       const projectDir = join(root, "project");
       await mkdir(projectDir, { recursive: true });
@@ -165,7 +178,7 @@ describe("Antigravity CLI native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)"
       await writeSkillDir(join(projectDir, ".agents", "skills"), "cosplay-smoke-proj-skill");
 
       const gitEnv = {
-        ...process.env,
+        ...nativeEnv,
         GIT_AUTHOR_NAME: "Smoke",
         GIT_AUTHOR_EMAIL: "smoke@example.com",
         GIT_COMMITTER_NAME: "Smoke",
@@ -210,6 +223,7 @@ describe("Antigravity CLI native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)"
         instructionsFile: instrA,
         skillName: "cosplay-smoke-profile-a",
         skillPath: skillPathA,
+        env: nativeEnv,
       });
       const ctxB = makeSmokeLaunchContext({
         sessionId: "smoke-b",
@@ -221,10 +235,11 @@ describe("Antigravity CLI native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)"
         instructionsFile: instrB,
         skillName: "cosplay-smoke-profile-b",
         skillPath: skillPathB,
+        env: nativeEnv,
       });
 
       // Validate fail-closed behavior honestly against real host state
-      const ambient = await adapter.inspectAmbient(process.env, projectRealPath);
+      const ambient = await adapter.inspectAmbient(nativeEnv, projectRealPath);
       const blockingAmbient = ambient.filter((s) => s.status === "blocking");
       const diagsA = await adapter.validate(ctxA);
       const errorsA = diagsA.filter((d) => d.severity === "error");
@@ -278,13 +293,22 @@ describe("Antigravity CLI native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)"
         expect(namesB).not.toContain(name);
       }
 
-      // Clean git tree (AC11) and untouched ~/.gemini/config
-      const gitStatus = await runCmd(["git", "status", "--porcelain"], { cwd: projectDir });
+      // Clean git tree (AC11) and untouched ~/.gemini/config, ~/.gemini/skills, ~/.agents/skills
+      const gitStatus = await runCmd(["git", "status", "--porcelain"], {
+        cwd: projectDir,
+        env: nativeEnv,
+      });
       expect(gitStatus.exitCode).toBe(0);
       expect(gitStatus.stdout).toBe("");
 
-      const mtimesAfter = await snapshotDirMtimes(sharedConfigDir);
+      const [mtimesAfter, geminiSkillsAfter, agentsSkillsAfter] = await Promise.all([
+        snapshotDirMtimes(sharedConfigDir),
+        snapshotDirMtimes(geminiSkillsDir),
+        snapshotDirMtimes(agentsSkillsDir),
+      ]);
       expect(mtimesAfter).toEqual(mtimesBefore);
+      expect(geminiSkillsAfter).toEqual(geminiSkillsBefore);
+      expect(agentsSkillsAfter).toEqual(agentsSkillsBefore);
     },
     60_000,
   );
