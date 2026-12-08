@@ -7,15 +7,19 @@ import {
   mkdtemp,
   readdir,
   readFile,
-  rename,
   rm,
   stat,
-  symlink,
   writeFile,
 } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import {
+  ensureDirectoryForPublish,
+  publishDirectoryAtomically,
+  type PublishDirectoryAtomicallyOptions,
+} from "../config/atomic.ts";
 import { ConfigError, type LoadedProfile } from "../config/load.ts";
 import { resolveCompiledEnvironmentDir, type CosplayPaths } from "../config/paths.ts";
+import { isWindowsPlatform } from "../config/platform.ts";
 import type { CosplayConfig } from "../config/schemas.ts";
 import { computeSkillDirectoryDigest } from "../skills/digest.ts";
 import type { ResolvedSkill, ResolvedSkillOrigin } from "../skills/resolve.ts";
@@ -65,6 +69,7 @@ export interface CompileEnvironmentInput {
   readonly harnessId: string;
   readonly harnessVersion: string;
   readonly adapterVersion: string;
+  readonly publishOptions?: PublishDirectoryAtomicallyOptions;
 }
 
 interface LoadedInstructionBlock {
@@ -130,7 +135,7 @@ function hashCanonical(value: unknown): string {
 }
 
 function escapeProvenanceAttr(value: string): string {
-  return value.replaceAll("\\", "\\\\").replaceAll('"', '\\"').replaceAll("-->", "--\\>");
+  return value.replaceAll('"', '\\"').replaceAll("-->", "--\\>");
 }
 
 async function loadInstructionBlocks(
@@ -222,6 +227,14 @@ async function buildCanonicalHarnessesSnapshot(
   return out;
 }
 
+export function isHardlinkedFileStat(
+  srcStat: { readonly ino: number },
+  destStat: { readonly ino: number; readonly nlink: number },
+): boolean {
+  const sameInode = destStat.ino !== 0 && srcStat.ino !== 0 && destStat.ino === srcStat.ino;
+  return sameInode || destStat.nlink > 1;
+}
+
 async function copySkillEntriesWithoutHardlinks(
   entries: readonly ScannedSkillEntry[],
   destSkillDir: string,
@@ -239,21 +252,20 @@ async function copySkillEntriesWithoutHardlinks(
 
     if (entry.kind === "dir") {
       await mkdir(destPath, { recursive: true });
-    } else if (entry.kind === "file") {
+    } else {
       await mkdir(dirname(destPath), { recursive: true });
       await copyFile(entry.absPath, destPath);
-      const safeMode = entry.executable ? 0o755 : 0o644;
-      await chmod(destPath, safeMode);
+      if (!isWindowsPlatform()) {
+        const safeMode = entry.executable ? 0o755 : 0o644;
+        await chmod(destPath, safeMode);
+      }
 
       const [srcStat, destStat] = await Promise.all([lstat(entry.absPath), lstat(destPath)]);
-      if (destStat.ino === srcStat.ino || destStat.nlink !== 1) {
+      if (isHardlinkedFileStat(srcStat, destStat)) {
         throw new Error(
           `Materialized file "${destPath}" appears hardlinked to registry file "${entry.absPath}"; aborting`,
         );
       }
-    } else {
-      await mkdir(dirname(destPath), { recursive: true });
-      await symlink(entry.linkTarget, destPath);
     }
   }
 }
@@ -500,7 +512,7 @@ export async function compileEnvironment(
   }
 
   // Stage in tmpDir, verify all materialized skill digests, and publish atomically.
-  await mkdir(input.paths.tmpDir, { recursive: true });
+  await ensureDirectoryForPublish(input.paths.tmpDir, input.publishOptions);
   const stageDir = await mkdtemp(join(input.paths.tmpDir, "env-compile-"));
 
   try {
@@ -534,26 +546,19 @@ export async function compileEnvironment(
       "utf8",
     );
 
-    await mkdir(dirname(environmentDir), { recursive: true });
-
-    try {
-      await rename(stageDir, environmentDir);
-      return buildResult(false);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "EEXIST" || code === "ENOTEMPTY" || code === "EISDIR") {
-        // Another concurrent launch published the same content-addressed environment.
-        await rm(stageDir, { recursive: true, force: true }).catch(() => {});
-        await verifyPublishedEnvironment(
+    const outcome = await publishDirectoryAtomically(
+      stageDir,
+      environmentDir,
+      () =>
+        verifyPublishedEnvironment(
           environmentDir,
           metadata,
           compiledInstructions,
           sortedSkills,
-        );
-        return buildResult(true);
-      }
-      throw err;
-    }
+        ),
+      input.publishOptions,
+    );
+    return buildResult(outcome === "reused");
   } catch (err) {
     await rm(stageDir, { recursive: true, force: true }).catch(() => {});
     throw err;

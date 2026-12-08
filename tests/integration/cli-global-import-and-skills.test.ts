@@ -1,43 +1,31 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { chmod, cp, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  createDirectoryLink,
+  createExecutableShim,
+  makeTempDirWithCleanup,
+  runCliSubprocess,
+} from "../helpers/process.ts";
 
-const CLI_ENTRY = resolve(import.meta.dir, "../../src/cli/index.ts");
+const IS_WINDOWS = process.platform === "win32";
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-cli-t16-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 async function runCli(
   args: string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ) {
-  const proc = Bun.spawn([process.execPath, CLI_ENTRY, ...args], {
-    cwd: options.cwd,
-    env: options.env,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
+  return runCliSubprocess(args, options);
 }
 
 async function makeHomeEnv() {
@@ -52,11 +40,11 @@ async function makeHomeEnv() {
     homeDir,
     xdgDataHome,
     cosplayDir: join(homeDir, ".cosplay"),
-    env: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    env: buildIsolatedEnv({
       HOME: homeDir,
+      USERPROFILE: homeDir,
       XDG_DATA_HOME: xdgDataHome,
-    },
+    }),
   };
 }
 
@@ -340,45 +328,61 @@ describe("Cosplay global skills and post-import unmanaged skills CLI", () => {
     await mkdir(binDir, { recursive: true });
     await mkdir(captureDir, { recursive: true });
 
-    const agyShim = join(binDir, "agy");
-    await writeFile(
-      agyShim,
-      [
-        "#!/bin/sh",
-        'if [ "$1" = "--version" ]; then echo "1.5.25"; exit 0; fi',
-        `printf '%s\\n' "$@" > "${join(captureDir, "agy-args.txt")}"`,
-        "exit 0",
+    await createExecutableShim({
+      dir: binDir,
+      name: "agy",
+      scriptContent: [
+        'import { writeFileSync } from "node:fs";',
+        "const args = process.argv.slice(2);",
+        'if (args[0] === "--version") { console.log("1.5.25"); process.exit(0); }',
+        `writeFileSync(${JSON.stringify(join(captureDir, "agy-args.txt"))}, JSON.stringify(args), "utf8");`,
+        "process.exit(0);",
       ].join("\n"),
-      "utf8",
-    );
-    await chmod(agyShim, 0o755);
+    });
 
-    const claudeShim = join(binDir, "claude");
-    await writeFile(
-      claudeShim,
-      [
-        "#!/bin/sh",
-        'if [ "$1" = "--version" ]; then echo "2.1.337 (Claude Code)"; exit 0; fi',
-        `printf '%s\\n' "$@" > "${join(captureDir, "claude-args.txt")}"`,
-        "exit 0",
+    await createExecutableShim({
+      dir: binDir,
+      name: "claude",
+      scriptContent: [
+        'import { writeFileSync } from "node:fs";',
+        "const args = process.argv.slice(2);",
+        'if (args[0] === "--version") { console.log("2.1.337 (Claude Code)"); process.exit(0); }',
+        `writeFileSync(${JSON.stringify(join(captureDir, "claude-args.txt"))}, JSON.stringify(args), "utf8");`,
+        "process.exit(0);",
       ].join("\n"),
-      "utf8",
+    });
+
+    const env = buildIsolatedEnv(
+      {
+        HOME: fx.homeDir,
+        USERPROFILE: fx.homeDir,
+        XDG_DATA_HOME: fx.xdgDataHome,
+      },
+      { prependPath: [binDir] },
     );
-    await chmod(claudeShim, 0o755);
 
-    const env = {
-      ...fx.env,
-      PATH: `${binDir}:${fx.env.PATH}`,
-    };
-
-    // Populate ~/.agents/skills and ~/.claude/skills symlink (skills.sh style)
+    // Populate ~/.agents/skills and ~/.claude/skills link/copy (skills.sh style)
     const agentsSkillsDir = join(fx.homeDir, ".agents", "skills");
     const selectedNative = await createSkillDir(agentsSkillsDir, "selected-skill");
     const leakNative = await createSkillDir(agentsSkillsDir, "leak-skill");
     const claudeSkillsDir = join(fx.homeDir, ".claude", "skills");
     await mkdir(claudeSkillsDir, { recursive: true });
-    await symlink(selectedNative, join(claudeSkillsDir, "selected-skill"));
-    await symlink(leakNative, join(claudeSkillsDir, "leak-skill"));
+    for (const [src, name] of [
+      [selectedNative, "selected-skill"],
+      [leakNative, "leak-skill"],
+    ] as const) {
+      const dest = join(claudeSkillsDir, name);
+      try {
+        await createDirectoryLink(src, dest);
+      } catch (err) {
+        const code = (err as NodeJS.ErrnoException).code;
+        if (IS_WINDOWS && (code === "EPERM" || code === "EACCES")) {
+          await cp(src, dest, { recursive: true });
+        } else {
+          throw err;
+        }
+      }
+    }
 
     expect((await runCli(["init"], { env })).exitCode).toBe(0);
     const importRes = await runCli(["skill", "import", "--global", "--json"], { env });
@@ -421,7 +425,9 @@ describe("Cosplay global skills and post-import unmanaged skills CLI", () => {
     // Strict-mode agy run excludes leak-skill via .agents/skills.json
     const agyRun = await runCli(["run", projectDir, "-p", "coding", "-H", "agy"], { env });
     expect(agyRun.exitCode).toBe(0);
-    const agyArgs = (await readFile(join(captureDir, "agy-args.txt"), "utf8")).trim().split("\n");
+    const agyArgs = JSON.parse(
+      await readFile(join(captureDir, "agy-args.txt"), "utf8"),
+    ) as string[];
     const addDirIdx = agyArgs.indexOf("--add-dir");
     expect(addDirIdx).toBeGreaterThan(-1);
     const agyEnvDir = agyArgs[addDirIdx + 1]!;
@@ -435,7 +441,9 @@ describe("Cosplay global skills and post-import unmanaged skills CLI", () => {
     // Strict-mode claude run omits user scope and only exposes selected-skill in --plugin-dir
     const claudeRun = await runCli(["run", projectDir, "-p", "coding", "-H", "claude"], { env });
     expect(claudeRun.exitCode).toBe(0);
-    const claudeArgs = (await readFile(join(captureDir, "claude-args.txt"), "utf8")).trim().split("\n");
+    const claudeArgs = JSON.parse(
+      await readFile(join(captureDir, "claude-args.txt"), "utf8"),
+    ) as string[];
     const sourcesIdx = claudeArgs.indexOf("--setting-sources");
     expect(sourcesIdx).toBeGreaterThan(-1);
     expect(claudeArgs[sourcesIdx + 1]).toBe("project,local");

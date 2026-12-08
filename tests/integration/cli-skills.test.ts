@@ -3,62 +3,47 @@ import {
   chmod,
   lstat,
   mkdir,
-  mkdtemp,
   readdir,
   readFile,
   realpath,
-  rm,
   stat,
   symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { computeSkillDirectoryDigest } from "../../src/skills/digest.ts";
 import { loadSkillsLock } from "../../src/skills/lockfile.ts";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  makeTempDirWithCleanup,
+  runCliSubprocess,
+  runSubprocess,
+} from "../helpers/process.ts";
 
-const CLI_ENTRY = resolve(import.meta.dir, "../../src/cli/index.ts");
+const IS_WINDOWS = process.platform === "win32";
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-cli-skills-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 async function runCmd(
   cmd: string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ) {
-  const proc = Bun.spawn(cmd, {
-    cwd: options.cwd,
-    env: options.env,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
+  return runSubprocess(cmd[0]!, cmd.slice(1), options);
 }
 
 async function runCli(
   args: string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ) {
-  return runCmd([process.execPath, CLI_ENTRY, ...args], options);
+  return runCliSubprocess(args, options);
 }
 
 async function makeHomeEnv() {
@@ -75,11 +60,11 @@ async function makeHomeEnv() {
     cosplayDir: join(homeDir, ".cosplay"),
     lockFile: join(homeDir, ".cosplay", "skills.lock.yaml"),
     registryDir: join(xdgDataHome, "cosplay", "registry"),
-    env: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    env: buildIsolatedEnv({
       HOME: homeDir,
+      USERPROFILE: homeDir,
       XDG_DATA_HOME: xdgDataHome,
-    },
+    }),
   };
 }
 
@@ -184,7 +169,9 @@ describe("cosplay skill CLI", () => {
 
     const revDir = join(fx.registryDir, "local", "code-linter", entry!.revision);
     expect(await computeSkillDirectoryDigest(revDir)).toBe(sourceDigest);
-    expect((await lstat(join(revDir, "scripts", "lint.sh"))).mode & 0o111).not.toBe(0);
+    if (!IS_WINDOWS) {
+      expect((await lstat(join(revDir, "scripts", "lint.sh"))).mode & 0o111).not.toBe(0);
+    }
 
     // Source git repository completely untouched
     const gitStatus = await runCmd(["git", "status", "--porcelain"], {
@@ -231,14 +218,30 @@ describe("cosplay skill CLI", () => {
     const secretFile = join(fx.root, "outside-secret.txt");
     await writeFile(secretFile, "SECRET_DATA\n");
 
-    // Escaping symlink
+    // Escaping symlink (OS file symlink when permitted, or junction fallback on Windows)
     const escapeSkill = await createSkillFixture(fx.root, "escape-skill");
-    await symlink("../outside-secret.txt", join(escapeSkill, "leak.txt"));
-    const escapeRes = await runCli(["skill", "import", escapeSkill], { env: fx.env });
-    expect(escapeRes.exitCode).toBe(1);
-    expect(escapeRes.stderr).toMatch(/symlink/i);
-    expect(await stat(fx.registryDir).then(() => true).catch(() => false)).toBe(false);
-    expect(await stat(fx.lockFile).then(() => true).catch(() => false)).toBe(false);
+    const createdEscapeLink = await symlink("../outside-secret.txt", join(escapeSkill, "leak.txt"), "file")
+      .then(() => true)
+      .catch(async (err: NodeJS.ErrnoException) => {
+        if (IS_WINDOWS && (err.code === "EPERM" || err.code === "EACCES")) {
+          return symlink(fx.root, join(escapeSkill, "escape-dir"), "junction")
+            .then(() => true)
+            .catch((jErr: NodeJS.ErrnoException) => {
+              if (jErr.code === "EPERM" || jErr.code === "EACCES") {
+                return false;
+              }
+              throw jErr;
+            });
+        }
+        throw err;
+      });
+    if (createdEscapeLink) {
+      const escapeRes = await runCli(["skill", "import", escapeSkill], { env: fx.env });
+      expect(escapeRes.exitCode).toBe(1);
+      expect(escapeRes.stderr).toMatch(/symlink/i);
+      expect(await stat(fx.registryDir).then(() => true).catch(() => false)).toBe(false);
+      expect(await stat(fx.lockFile).then(() => true).catch(() => false)).toBe(false);
+    }
 
     // Traversal skill name in frontmatter
     const badNameSkill = await createSkillFixture(fx.root, "bad-name-skill", {
@@ -346,14 +349,22 @@ describe("cosplay skill CLI", () => {
     expect((await runCli(["skill", "import", skill1], { env: fx.env })).exitCode).toBe(0);
     const lockBefore = await readFile(fx.lockFile, "utf8");
 
-    // Make ~/.cosplay read-only so atomicWriteFile fails creating its temp file
-    await chmod(fx.cosplayDir, 0o555);
+    // Block lockfile overwrite (read-only ~/.cosplay on POSIX; read-only skills.lock.yaml on Windows)
+    if (IS_WINDOWS) {
+      await chmod(fx.lockFile, 0o444);
+    } else {
+      await chmod(fx.cosplayDir, 0o555);
+    }
     try {
       const failed = await runCli(["skill", "import", skill2], { env: fx.env });
       expect(failed.exitCode).toBe(1);
       expect(failed.stderr).toContain("Error:");
     } finally {
-      await chmod(fx.cosplayDir, 0o755);
+      if (IS_WINDOWS) {
+        await chmod(fx.lockFile, 0o644);
+      } else {
+        await chmod(fx.cosplayDir, 0o755);
+      }
     }
 
     expect(await readFile(fx.lockFile, "utf8")).toBe(lockBefore);

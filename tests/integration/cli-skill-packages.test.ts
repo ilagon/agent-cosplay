@@ -1,54 +1,40 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, mkdtemp, readFile, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { mkdir, readFile, writeFile } from "node:fs/promises";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { loadProfile } from "../../src/config/load.ts";
 import { resolveCosplayPaths } from "../../src/config/paths.ts";
 import { saveSkillsLockAtomic } from "../../src/skills/lockfile.ts";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  makeTempDirWithCleanup,
+  runCliSubprocess,
+  runSubprocess,
+} from "../helpers/process.ts";
 
-const CLI_ENTRY = resolve(import.meta.dir, "../../src/cli/index.ts");
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-pkg-int-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 async function runCmd(
   cmd: string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ) {
-  const proc = Bun.spawn(cmd, {
-    cwd: options.cwd,
-    env: options.env,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
+  return runSubprocess(cmd[0]!, cmd.slice(1), options);
 }
 
 async function runCli(
   args: string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ) {
-  return runCmd([process.execPath, CLI_ENTRY, ...args], options);
+  return runCliSubprocess(args, options);
 }
 
 async function setupMultiPackageFixture() {
@@ -80,24 +66,24 @@ async function setupMultiPackageFixture() {
     "utf8",
   );
 
-  const gitEnv = {
-    PATH: process.env.PATH ?? "/usr/bin:/bin",
+  const gitEnv = buildIsolatedEnv({
     HOME: homeDir,
+    USERPROFILE: homeDir,
     GIT_AUTHOR_NAME: "Test",
     GIT_AUTHOR_EMAIL: "test@example.com",
     GIT_COMMITTER_NAME: "Test",
     GIT_COMMITTER_EMAIL: "test@example.com",
     GIT_TERMINAL_PROMPT: "0",
-  };
+  });
   expect((await runCmd(["git", "init", "-b", "main"], { cwd: gitRepoDir, env: gitEnv })).exitCode).toBe(0);
   expect((await runCmd(["git", "add", "."], { cwd: gitRepoDir, env: gitEnv })).exitCode).toBe(0);
   expect((await runCmd(["git", "commit", "-m", "init"], { cwd: gitRepoDir, env: gitEnv })).exitCode).toBe(0);
 
-  const env: Record<string, string> = {
-    PATH: process.env.PATH ?? "/usr/bin:/bin",
+  const env = buildIsolatedEnv({
     HOME: homeDir,
+    USERPROFILE: homeDir,
     XDG_DATA_HOME: xdgDataHome,
-  };
+  });
 
   expect((await runCli(["init"], { env })).exitCode).toBe(0);
   expect((await runCli(["skill", "import", localSkillDir], { env })).exitCode).toBe(0);

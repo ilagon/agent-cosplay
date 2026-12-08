@@ -1,8 +1,8 @@
 import { createHash } from "node:crypto";
-import { lstat, mkdir, mkdtemp, readdir, realpath, rm, stat } from "node:fs/promises";
+import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, stat } from "node:fs/promises";
 import { join, resolve } from "node:path";
-import { fileURLToPath } from "node:url";
 import type { CosplayPaths } from "../config/paths.ts";
+import { isWindowsPlatform } from "../config/platform.ts";
 import { runCapturedProcess } from "../runtime/process.ts";
 import {
   getSkillPackageId,
@@ -157,19 +157,31 @@ function buildRemotePackageId(rawPath: string, rawUrl: string): string {
   return packageId;
 }
 
+const WINDOWS_DRIVE_SEGMENT_PATTERN = /^[a-zA-Z]:$/;
+
 function buildFilePackageId(url: URL, rawUrl: string): string {
   const afterScheme = rawUrl.slice(rawUrl.indexOf("://") + 3);
   const rawPath = afterScheme.split(/[?#]/)[0] ?? "";
   assertNoRawPathTraversal(rawPath, rawUrl);
 
-  let fsPath: string;
+  let decodedPathname: string;
   try {
-    fsPath = fileURLToPath(url);
+    decodedPathname = decodeURIComponent(url.pathname);
   } catch {
     throw new SkillValidationError(`Invalid file:// Git URL "${rawUrl}". ${EXPECTED_URL_HINT}.`);
   }
 
-  const parts = fsPath.split(/[\\/]/).filter((seg) => seg.length > 0);
+  if (decodedPathname.includes("\\") || decodedPathname.includes("\0")) {
+    throw new SkillValidationError(`Invalid path characters in Git URL "${rawUrl}"`);
+  }
+
+  const rawParts = decodedPathname.split("/").filter((seg) => seg.length > 0);
+  const isLocalHost = url.hostname.length === 0 || url.hostname.toLowerCase() === "localhost";
+  const parts =
+    isLocalHost && rawParts.length > 0 && WINDOWS_DRIVE_SEGMENT_PATTERN.test(rawParts[0]!)
+      ? rawParts.slice(1)
+      : rawParts;
+
   if (parts.length === 0) {
     throw new SkillValidationError(
       `Git URL "${rawUrl}" is missing a repository path. ${EXPECTED_URL_HINT}.`,
@@ -322,37 +334,148 @@ function normalizeSubpathOption(rawSubpath: string): string | undefined {
   return normalized;
 }
 
+const STRIPPED_GIT_ENV_KEYS = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+  "GIT_COMMON_DIR",
+]);
+
 async function execGit(
   args: readonly string[],
   cwd: string,
+  hooksDir: string,
+  options: { readonly trim?: boolean } = {},
 ): Promise<{ readonly stdout: string; readonly stderr: string; readonly exitCode: number }> {
   const cleanEnv: Record<string, string | undefined> = { ...process.env };
-  delete cleanEnv.GIT_DIR;
-  delete cleanEnv.GIT_WORK_TREE;
-  delete cleanEnv.GIT_INDEX_FILE;
-  delete cleanEnv.GIT_OBJECT_DIRECTORY;
-  delete cleanEnv.GIT_ALTERNATE_OBJECT_DIRECTORIES;
-  delete cleanEnv.GIT_COMMON_DIR;
+  for (const key of Object.keys(cleanEnv)) {
+    if (STRIPPED_GIT_ENV_KEYS.has(key.toUpperCase())) {
+      delete cleanEnv[key];
+    }
+  }
   cleanEnv.GIT_TERMINAL_PROMPT = "0";
 
   const { stdout, stderr, exitCode } = await runCapturedProcess(
     "git",
-    ["-c", "core.hooksPath=/dev/null", "-c", "advice.detachedHead=false", ...args],
+    [
+      "-c",
+      `core.hooksPath=${hooksDir}`,
+      "-c",
+      "core.autocrlf=false",
+      "-c",
+      "advice.detachedHead=false",
+      ...args,
+    ],
     {
       cwd,
       env: cleanEnv,
     },
   );
-  return { stdout: stdout.trim(), stderr: stderr.trim(), exitCode };
+  const shouldTrim = options.trim ?? true;
+  return {
+    stdout: shouldTrim ? stdout.trim() : stdout,
+    stderr: stderr.trim(),
+    exitCode,
+  };
+}
+
+async function listGitSymlinkPaths(
+  repoDir: string,
+  resolvedSha: string,
+  hooksDir: string,
+  sourceUrl: string,
+): Promise<ReadonlySet<string>> {
+  const res = await execGit(["ls-tree", "-r", "-z", resolvedSha], repoDir, hooksDir, {
+    trim: false,
+  });
+  if (res.exitCode !== 0) {
+    throw new SkillValidationError(
+      `Failed to inspect Git tree for commit ${resolvedSha} in "${sourceUrl}"${res.stderr ? `: ${res.stderr}` : ""}`,
+    );
+  }
+
+  const symlinks = new Set<string>();
+  for (const record of res.stdout.split("\0")) {
+    if (record.length === 0) {
+      continue;
+    }
+    const tabIdx = record.indexOf("\t");
+    if (tabIdx === -1) {
+      continue;
+    }
+    const meta = record.slice(0, tabIdx);
+    const repoRelPath = record.slice(tabIdx + 1);
+    const mode = meta.split(" ", 1)[0];
+    if (mode === "120000" && repoRelPath.length > 0) {
+      symlinks.add(repoRelPath);
+    }
+  }
+  return symlinks;
+}
+
+function getSkillGitSymlinkPaths(
+  repoSymlinkPaths: ReadonlySet<string>,
+  subpath: string | undefined,
+): ReadonlySet<string> {
+  if (repoSymlinkPaths.size === 0) {
+    return repoSymlinkPaths;
+  }
+  if (subpath === undefined) {
+    return repoSymlinkPaths;
+  }
+  const prefix = `${subpath}/`;
+  const result = new Set<string>();
+  for (const repoPath of repoSymlinkPaths) {
+    if (repoPath.startsWith(prefix)) {
+      result.add(repoPath.slice(prefix.length));
+    }
+  }
+  return result;
+}
+
+async function makeTreeWritableForRemoval(rootDir: string): Promise<void> {
+  let entries;
+  try {
+    entries = await readdir(rootDir, { withFileTypes: true });
+  } catch {
+    return;
+  }
+  for (const entry of entries) {
+    const fullPath = join(rootDir, entry.name);
+    if (entry.isDirectory()) {
+      await chmod(fullPath, 0o777).catch(() => {});
+      await makeTreeWritableForRemoval(fullPath);
+    } else if (!entry.isSymbolicLink()) {
+      await chmod(fullPath, 0o666).catch(() => {});
+    }
+  }
+  await chmod(rootDir, 0o777).catch(() => {});
+}
+
+async function removeWorkDirBestEffort(workDir: string): Promise<void> {
+  try {
+    await rm(workDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 40 });
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (isWindowsPlatform() && (code === "EPERM" || code === "EACCES")) {
+      await makeTreeWritableForRemoval(workDir);
+      await rm(workDir, { recursive: true, force: true, maxRetries: 3, retryDelay: 40 }).catch(
+        () => {},
+      );
+    }
+  }
 }
 
 async function resolveGitRevision(
   repoDir: string,
+  hooksDir: string,
   sourceUrl: string,
   requestedRef?: string,
 ): Promise<string> {
   if (requestedRef === undefined) {
-    const headRes = await execGit(["rev-parse", "--verify", "HEAD^{commit}"], repoDir);
+    const headRes = await execGit(["rev-parse", "--verify", "HEAD^{commit}"], repoDir, hooksDir);
     if (headRes.exitCode !== 0 || !FULL_COMMIT_SHA_PATTERN.test(headRes.stdout)) {
       throw new SkillValidationError(
         `Failed to resolve default HEAD commit in ${sourceUrl}${headRes.stderr ? `: ${headRes.stderr}` : ""}`,
@@ -365,6 +488,7 @@ async function resolveGitRevision(
   const direct = await execGit(
     ["rev-parse", "--verify", "--end-of-options", `${requestedRef}^{commit}`],
     repoDir,
+    hooksDir,
   );
   if (direct.exitCode === 0 && FULL_COMMIT_SHA_PATTERN.test(direct.stdout)) {
     return direct.stdout;
@@ -374,15 +498,24 @@ async function resolveGitRevision(
   const remoteBranch = await execGit(
     ["rev-parse", "--verify", "--end-of-options", `refs/remotes/origin/${requestedRef}^{commit}`],
     repoDir,
+    hooksDir,
   );
   if (remoteBranch.exitCode === 0 && FULL_COMMIT_SHA_PATTERN.test(remoteBranch.stdout)) {
     return remoteBranch.stdout;
   }
 
   // Try explicit fetch for custom refs or unadvertised SHAs
-  const fetched = await execGit(["fetch", "--quiet", "origin", "--", requestedRef], repoDir);
+  const fetched = await execGit(
+    ["fetch", "--quiet", "origin", "--", requestedRef],
+    repoDir,
+    hooksDir,
+  );
   if (fetched.exitCode === 0) {
-    const fetchedSha = await execGit(["rev-parse", "--verify", "FETCH_HEAD^{commit}"], repoDir);
+    const fetchedSha = await execGit(
+      ["rev-parse", "--verify", "FETCH_HEAD^{commit}"],
+      repoDir,
+      hooksDir,
+    );
     if (fetchedSha.exitCode === 0 && FULL_COMMIT_SHA_PATTERN.test(fetchedSha.stdout)) {
       return fetchedSha.stdout;
     }
@@ -403,6 +536,7 @@ async function resolveExplicitSubpathCandidate(
   normalizedSubpath: string | undefined,
   sourceUrl: string,
   revision: string,
+  repoSymlinkPaths: ReadonlySet<string>,
 ): Promise<DiscoveredSkillCandidate> {
   if (normalizedSubpath === undefined) {
     return { dir: repoRealRoot };
@@ -415,9 +549,16 @@ async function resolveExplicitSubpathCandidate(
     );
   }
 
-  // Ensure no path segment along subpath is a symlink escaping repo root
+  // Ensure no path segment along subpath is a symlink (OS or Git 120000) escaping repo root
   let current = repoRealRoot;
+  let relSoFar = "";
   for (const seg of normalizedSubpath.split("/")) {
+    relSoFar = relSoFar.length > 0 ? `${relSoFar}/${seg}` : seg;
+    if (repoSymlinkPaths.has(relSoFar)) {
+      throw new SkillValidationError(
+        `Rejected symlink in subpath "${normalizedSubpath}" of ${sourceUrl}`,
+      );
+    }
     current = join(current, seg);
     let st;
     try {
@@ -456,6 +597,7 @@ async function discoverSkillsInRepo(
   repoRealRoot: string,
   sourceUrl: string,
   revision: string,
+  repoSymlinkPaths: ReadonlySet<string>,
 ): Promise<readonly DiscoveredSkillCandidate[]> {
   const candidates: DiscoveredSkillCandidate[] = [];
 
@@ -476,10 +618,13 @@ async function discoverSkillsInRepo(
       if (name === ".git") {
         continue;
       }
+      const nextRel = relPrefix.length > 0 ? `${relPrefix}/${name}` : name;
+      if (repoSymlinkPaths.has(nextRel)) {
+        continue;
+      }
       const entryPath = join(currentDir, name);
       const st = await lstat(entryPath);
       if (st.isDirectory()) {
-        const nextRel = relPrefix.length > 0 ? `${relPrefix}/${name}` : name;
         await walk(entryPath, nextRel);
       }
     }
@@ -520,10 +665,14 @@ export async function installGitSkill(
   const workDir = await mkdtemp(join(paths.tmpDir, "git-install-"));
 
   try {
+    const hooksDir = join(workDir, "empty-hooks");
+    await mkdir(hooksDir, { recursive: true });
+
     const repoDir = join(workDir, "repo");
     const cloneRes = await execGit(
       ["clone", "--quiet", "--no-checkout", "--no-recurse-submodules", "--", sourceUrl, repoDir],
       workDir,
+      hooksDir,
     );
     if (cloneRes.exitCode !== 0) {
       throw new SkillValidationError(
@@ -531,17 +680,20 @@ export async function installGitSkill(
       );
     }
 
-    const resolvedSha = await resolveGitRevision(repoDir, sourceUrl, requestedRef);
+    const resolvedSha = await resolveGitRevision(repoDir, hooksDir, sourceUrl, requestedRef);
 
     const checkoutRes = await execGit(
       ["checkout", "--quiet", "--detach", resolvedSha],
       repoDir,
+      hooksDir,
     );
     if (checkoutRes.exitCode !== 0) {
       throw new SkillValidationError(
         `Failed to checkout commit ${resolvedSha} in "${sourceUrl}"${checkoutRes.stderr ? `: ${checkoutRes.stderr}` : ""}`,
       );
     }
+
+    const repoSymlinkPaths = await listGitSymlinkPaths(repoDir, resolvedSha, hooksDir, sourceUrl);
 
     const repoRealRoot = await realpath(repoDir);
     const repoStat = await stat(repoRealRoot);
@@ -556,9 +708,10 @@ export async function installGitSkill(
             normalizedSubpath,
             sourceUrl,
             resolvedSha,
+            repoSymlinkPaths,
           ),
         ]
-      : await discoverSkillsInRepo(repoRealRoot, sourceUrl, resolvedSha);
+      : await discoverSkillsInRepo(repoRealRoot, sourceUrl, resolvedSha, repoSymlinkPaths);
 
     // Phase 1: purely read-only inspection and validation of every candidate before any write.
     const existingLock = await loadSkillsLock(paths.skillsLockFile);
@@ -566,7 +719,10 @@ export async function installGitSkill(
     const prepared: PreparedGitSkill[] = [];
 
     for (const candidate of candidates) {
-      const inspection = await inspectSkillDirectory(candidate.dir);
+      const skillGitSymlinks = getSkillGitSymlinkPaths(repoSymlinkPaths, candidate.subpath);
+      const inspection = await inspectSkillDirectory(candidate.dir, {
+        gitSymlinkRelPaths: skillGitSymlinks,
+      });
       const visibleName = inspection.frontmatter.name;
       const qualifiedId = `${packageId}/${visibleName}`;
 
@@ -710,6 +866,6 @@ export async function installGitSkill(
       skills: installedItems,
     };
   } finally {
-    await rm(workDir, { recursive: true, force: true }).catch(() => {});
+    await removeWorkDirBestEffort(workDir);
   }
 }

@@ -3,81 +3,75 @@ import {
   chmod,
   lstat,
   mkdir,
-  mkdtemp,
   readdir,
   readFile,
-  rm,
   stat,
-  symlink,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { computeSkillDirectoryDigest } from "../../src/skills/digest.ts";
 import { loadSkillsLock } from "../../src/skills/lockfile.ts";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  makeTempDirWithCleanup,
+  runCliSubprocess,
+  runSubprocess,
+} from "../helpers/process.ts";
 
-const CLI_ENTRY = resolve(import.meta.dir, "../../src/cli/index.ts");
+const IS_WINDOWS = process.platform === "win32";
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-cli-git-install-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 async function runCmd(
   cmd: string[],
-  options: { cwd?: string; env?: Record<string, string | undefined> } = {},
+  options: { cwd?: string; env?: Record<string, string | undefined>; stdin?: string } = {},
 ) {
-  const proc = Bun.spawn(cmd, {
-    cwd: options.cwd,
-    env: options.env,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
+  return runSubprocess(cmd[0]!, cmd.slice(1), options);
 }
 
 async function runCli(
   args: string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ) {
-  return runCmd([process.execPath, CLI_ENTRY, ...args], options);
+  return runCliSubprocess(args, options);
 }
 
-async function runGit(args: string[], cwd: string): Promise<string> {
-  const res = await runCmd(["git", ...args], {
+async function runGit(
+  args: string[],
+  cwd: string,
+  options: { stdin?: string } = {},
+): Promise<string> {
+  const res = await runCmd(["git", "-c", "core.autocrlf=false", ...args], {
     cwd,
-    env: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    env: buildIsolatedEnv({
       HOME: cwd,
+      USERPROFILE: cwd,
       GIT_AUTHOR_NAME: "Test Author",
       GIT_AUTHOR_EMAIL: "test@example.com",
       GIT_COMMITTER_NAME: "Test Committer",
       GIT_COMMITTER_EMAIL: "test@example.com",
       GIT_TERMINAL_PROMPT: "0",
-    },
+    }),
+    stdin: options.stdin,
   });
   if (res.exitCode !== 0) {
     throw new Error(`git ${args.join(" ")} failed (${res.exitCode}): ${res.stderr}`);
   }
   return res.stdout.trim();
+}
+
+async function stageGitSymlink(repoDir: string, repoRelPath: string, target: string): Promise<void> {
+  const blobSha = await runGit(["hash-object", "-w", "--stdin"], repoDir, { stdin: target });
+  await runGit(["update-index", "--add", "--cacheinfo", `120000,${blobSha},${repoRelPath}`], repoDir);
 }
 
 async function makeHomeEnv() {
@@ -95,11 +89,11 @@ async function makeHomeEnv() {
     lockFile: join(homeDir, ".cosplay", "skills.lock.yaml"),
     registryDir: join(xdgDataHome, "cosplay", "registry"),
     tmpDir: join(xdgDataHome, "cosplay", "tmp"),
-    env: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    env: buildIsolatedEnv({
       HOME: homeDir,
+      USERPROFILE: homeDir,
       XDG_DATA_HOME: xdgDataHome,
-    },
+    }),
   };
 }
 
@@ -220,7 +214,9 @@ describe("cosplay skill install CLI", () => {
     // Registry holds verified immutable copies
     const dbgRevDir = join(fx.registryDir, "acme", "toolkit", "debugger", commitSha);
     expect(await computeSkillDirectoryDigest(dbgRevDir)).toBe(expectedDebuggerDigest);
-    expect((await lstat(join(dbgRevDir, "scripts", "setup.sh"))).mode & 0o111).not.toBe(0);
+    if (!IS_WINDOWS) {
+      expect((await lstat(join(dbgRevDir, "scripts", "setup.sh"))).mode & 0o111).not.toBe(0);
+    }
 
     // Profile untouched (AC02)
     expect(await readFile(profileYamlPath, "utf8")).toBe(originalProfileYaml);
@@ -405,13 +401,13 @@ describe("cosplay skill install CLI", () => {
     expect(await readFile(fx.lockFile, "utf8")).toBe(lockBefore);
     expect(await readdir(fx.tmpDir)).toEqual([]);
 
-    // 5) Malicious repo with escaping symlink
+    // 5) Malicious repo with escaping Git 120000 symlink
     const evilRepo = join(fx.root, "evil", "bad");
     await mkdir(evilRepo, { recursive: true });
     await runGit(["init", "-b", "main"], evilRepo);
     await writeSkillDir(join(evilRepo, "skills", "sneaky"), { name: "sneaky" });
-    await symlink("../../../etc/passwd", join(evilRepo, "skills", "sneaky", "leak.txt"));
     await runGit(["add", "."], evilRepo);
+    await stageGitSymlink(evilRepo, "skills/sneaky/leak.txt", "../../../etc/passwd");
     await runGit(["commit", "-m", "evil"], evilRepo);
 
     const evilRes = await runCli(["skill", "install", pathToFileURL(evilRepo).href], {
@@ -422,7 +418,7 @@ describe("cosplay skill install CLI", () => {
     expect(await readFile(fx.lockFile, "utf8")).toBe(lockBefore);
     expect(await readdir(fx.tmpDir)).toEqual([]);
 
-    // 6) Failed lockfile write (read-only ~/.cosplay) leaves lockfile intact and no leftover .tmp files
+    // 6) Failed lockfile write leaves lockfile intact and no leftover .tmp files
     const blockedRepo = join(fx.root, "blocked", "pkg");
     await mkdir(blockedRepo, { recursive: true });
     await runGit(["init", "-b", "main"], blockedRepo);
@@ -430,7 +426,11 @@ describe("cosplay skill install CLI", () => {
     await runGit(["add", "."], blockedRepo);
     await runGit(["commit", "-m", "extra"], blockedRepo);
 
-    await chmod(fx.cosplayDir, 0o555);
+    if (IS_WINDOWS) {
+      await chmod(fx.lockFile, 0o444);
+    } else {
+      await chmod(fx.cosplayDir, 0o555);
+    }
     try {
       const blockedRes = await runCli(["skill", "install", pathToFileURL(blockedRepo).href], {
         env: fx.env,
@@ -438,12 +438,43 @@ describe("cosplay skill install CLI", () => {
       expect(blockedRes.exitCode).toBe(1);
       expect(blockedRes.stderr).toContain("Error:");
     } finally {
-      await chmod(fx.cosplayDir, 0o755);
+      if (IS_WINDOWS) {
+        await chmod(fx.lockFile, 0o644);
+      } else {
+        await chmod(fx.cosplayDir, 0o755);
+      }
     }
 
     expect(await readFile(fx.lockFile, "utf8")).toBe(lockBefore);
     const cosplayEntries = await readdir(fx.cosplayDir);
     expect(cosplayEntries.filter((f) => f.endsWith(".tmp"))).toEqual([]);
+    expect(await readdir(fx.tmpDir)).toEqual([]);
+  });
+
+  test("materializes valid internal Git 120000 file symlinks into regular files via CLI without OS symlinks", async () => {
+    const fx = await makeHomeEnv();
+    const repoDir = join(fx.root, "acme", "linked-cli");
+    await mkdir(repoDir, { recursive: true });
+    await runGit(["init", "-b", "main"], repoDir);
+    await writeSkillDir(join(repoDir, "skills", "linked"), { name: "linked" });
+    await runGit(["add", "."], repoDir);
+    await stageGitSymlink(repoDir, "skills/linked/references/alias.md", "guide.md");
+    await runGit(["commit", "-m", "add internal symlink"], repoDir);
+
+    const res = await runCli(["skill", "install", pathToFileURL(repoDir).href, "--json"], {
+      env: fx.env,
+    });
+    expect(res.exitCode, res.stderr).toBe(0);
+    const parsed = JSON.parse(res.stdout) as {
+      skills: Array<{ id: string; registry_path: string }>;
+    };
+    expect(parsed.skills.map((s) => s.id)).toEqual(["acme/linked-cli/linked"]);
+    const regDir = parsed.skills[0]!.registry_path;
+    const aliasPath = join(regDir, "references", "alias.md");
+    const aliasStat = await lstat(aliasPath);
+    expect(aliasStat.isSymbolicLink()).toBe(false);
+    expect(aliasStat.isFile()).toBe(true);
+    expect(await readFile(aliasPath, "utf8")).toBe("Reference for linked\n");
     expect(await readdir(fx.tmpDir)).toEqual([]);
   });
 });

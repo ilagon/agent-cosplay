@@ -1,7 +1,6 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { chmod, lstat, mkdir, readdir, readFile, stat, writeFile } from "node:fs/promises";
+import { join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { resolveCosplayPaths } from "../../src/config/paths.ts";
 import { computeSkillDirectoryDigest } from "../../src/skills/digest.ts";
@@ -12,49 +11,56 @@ import {
 } from "../../src/skills/install.ts";
 import { loadSkillsLock } from "../../src/skills/lockfile.ts";
 import { resolveRegistryRevisionPath } from "../../src/skills/publish.ts";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  makeTempDirWithCleanup,
+  runSubprocess,
+} from "../helpers/process.ts";
 
+const IS_WINDOWS = process.platform === "win32";
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-git-install-test-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
-async function runGit(args: string[], cwd: string): Promise<string> {
-  const proc = Bun.spawn(["git", ...args], {
+async function runGit(
+  args: string[],
+  cwd: string,
+  options: { stdin?: string; extraEnv?: Record<string, string> } = {},
+): Promise<string> {
+  const res = await runSubprocess("git", ["-c", "core.autocrlf=false", ...args], {
     cwd,
-    env: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    env: buildIsolatedEnv({
       HOME: cwd,
+      USERPROFILE: cwd,
       GIT_AUTHOR_NAME: "Test Author",
       GIT_AUTHOR_EMAIL: "test@example.com",
       GIT_COMMITTER_NAME: "Test Committer",
       GIT_COMMITTER_EMAIL: "test@example.com",
       GIT_TERMINAL_PROMPT: "0",
-    },
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
+      ...options.extraEnv,
+    }),
+    stdin: options.stdin,
   });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  if (exitCode !== 0) {
-    throw new Error(`git ${args.join(" ")} failed (${exitCode}): ${stderr}`);
+  if (res.exitCode !== 0) {
+    throw new Error(`git ${args.join(" ")} failed (${res.exitCode}): ${res.stderr}`);
   }
-  return stdout.trim();
+  return res.stdout.trim();
+}
+
+/**
+ * Portably stages a Git mode `120000` symlink entry in the index without needing OS `fs.symlink()`
+ * (works on Windows without Developer Mode or Administrator privileges).
+ */
+async function stageGitSymlink(repoDir: string, repoRelPath: string, target: string): Promise<void> {
+  const blobSha = await runGit(["hash-object", "-w", "--stdin"], repoDir, { stdin: target });
+  await runGit(["update-index", "--add", "--cacheinfo", `120000,${blobSha},${repoRelPath}`], repoDir);
 }
 
 async function writeSkillDir(
@@ -123,6 +129,35 @@ describe("parseGitSkillSource", () => {
       sourceUrl: "file:///tmp/acme/toolkit.git",
       packageId: "acme/toolkit",
     });
+
+    expect(parseGitSkillSource("file:///C:/Users/alice/acme/toolkit.git")).toEqual({
+      sourceUrl: "file:///C:/Users/alice/acme/toolkit.git",
+      packageId: "acme/toolkit",
+    });
+
+    expect(parseGitSkillSource("file://localhost/C:/acme/toolkit.git")).toEqual({
+      sourceUrl: "file://localhost/C:/acme/toolkit.git",
+      packageId: "acme/toolkit",
+    });
+
+    expect(parseGitSkillSource("file:///C:/solo-repo.git")).toEqual({
+      sourceUrl: "file:///C:/solo-repo.git",
+      packageId: "solo-repo",
+    });
+
+    expect(parseGitSkillSource("file://server/share/acme/toolkit.git")).toEqual({
+      sourceUrl: "file://server/share/acme/toolkit.git",
+      packageId: "acme/toolkit",
+    });
+  });
+
+  test("rejects traversal and missing repo paths in file:// URLs across POSIX and Windows", () => {
+    expect(() => parseGitSkillSource("file:///tmp/../etc/passwd")).toThrow(/traversal/i);
+    expect(() => parseGitSkillSource("file:///C:/acme/../evil.git")).toThrow(/traversal/i);
+    expect(() => parseGitSkillSource("file:///C:/acme/%2e%2e/evil.git")).toThrow(/traversal/i);
+    expect(() => parseGitSkillSource("file:///C:/acme%5cevil.git")).toThrow(/invalid path/i);
+    expect(() => parseGitSkillSource("file:///")).toThrow(/missing a repository path/i);
+    expect(() => parseGitSkillSource("file:///C:/")).toThrow(/missing a repository path/i);
   });
 
   test("rejects skills.sh-style shorthand specifiers with an actionable URL format error", () => {
@@ -161,9 +196,10 @@ describe("resolveRegistryRevisionPath", () => {
       ).toThrow(/revision/i);
     }
 
+    const regRoot = resolve("/tmp/registry");
     expect(
-      resolveRegistryRevisionPath("/tmp/registry", "acme/toolkit/alpha", "a".repeat(40)),
-    ).toBe(`/tmp/registry/acme/toolkit/alpha/${"a".repeat(40)}`);
+      resolveRegistryRevisionPath(regRoot, "acme/toolkit/alpha", "a".repeat(40)),
+    ).toBe(join(regRoot, "acme", "toolkit", "alpha", "a".repeat(40)));
   });
 });
 
@@ -261,7 +297,9 @@ describe("installGitSkill", () => {
     expect(result.skills[1]?.registryPath).toBe(betaRevDir);
     expect(await computeSkillDirectoryDigest(alphaRevDir)).toBe(expectedAlphaDigest);
     expect(await computeSkillDirectoryDigest(betaRevDir)).toBe(expectedBetaDigest);
-    expect((await lstat(join(alphaRevDir, "scripts", "install.sh"))).mode & 0o111).not.toBe(0);
+    if (!IS_WINDOWS) {
+      expect((await lstat(join(alphaRevDir, "scripts", "install.sh"))).mode & 0o111).not.toBe(0);
+    }
 
     // Lockfile records source URL, subpath, full commit SHA, and integrity digest
     const lock = await loadSkillsLock(paths.skillsLockFile);
@@ -480,14 +518,14 @@ describe("installGitSkill", () => {
     expect(await readFile(paths.skillsLockFile, "utf8")).toBe(lockBefore);
     expect(await readdir(paths.tmpDir)).toEqual([]);
 
-    // 5) Multi-skill repo where one skill has an escaping symlink -> ZERO skills published
+    // 5) Multi-skill repo where one skill has an escaping Git 120000 symlink -> ZERO skills published
     const mixedRepo = join(root, "mixed", "bad-pkg");
     await mkdir(mixedRepo, { recursive: true });
     await runGit(["init", "-b", "main"], mixedRepo);
     await writeSkillDir(join(mixedRepo, "skills", "innocent"), { name: "innocent" });
     await writeSkillDir(join(mixedRepo, "skills", "malicious"), { name: "malicious" });
-    await symlink("../../../outside.txt", join(mixedRepo, "skills", "malicious", "leak.txt"));
     await runGit(["add", "."], mixedRepo);
+    await stageGitSymlink(mixedRepo, "skills/malicious/leak.txt", "../../../outside.txt");
     await runGit(["commit", "-m", "mixed"], mixedRepo);
 
     await expect(installGitSkill(pathToFileURL(mixedRepo).href, paths)).rejects.toThrow(
@@ -568,5 +606,111 @@ describe("installGitSkill", () => {
     expect(result.skills[0]?.name).toBe("unicode-tool");
     expect(result.skills[0]?.status).toBe("installed");
     expect(await readdir(paths.tmpDir)).toEqual([]);
+  });
+
+  test("materializes valid Git 120000 internal relative file symlinks to regular files with identical digest and rejects escaping/dangling/cyclic/directory 120000 entries", async () => {
+    const root = await makeTempDir();
+    const paths = resolveCosplayPaths({ XDG_DATA_HOME: join(root, "xdg") }, join(root, "home"));
+
+    // Reference directory with ordinary copied files (what materialized output MUST equal byte-for-byte)
+    const plainDir = join(root, "plain-expected");
+    await mkdir(join(plainDir, "references"), { recursive: true });
+    await mkdir(join(plainDir, "nested"), { recursive: true });
+    const skillMd = "---\nname: symlinked-skill\ndescription: Skill with internal 120000 symlinks\n---\n# Symlinked\n";
+    const canonicalContent = "Canonical guide line 1\nLine 2\n";
+    await writeFile(join(plainDir, "SKILL.md"), skillMd);
+    await writeFile(join(plainDir, "references", "canonical.md"), canonicalContent);
+    await writeFile(join(plainDir, "references", "alias.md"), canonicalContent);
+    await writeFile(join(plainDir, "nested", "chained.md"), canonicalContent);
+    const expectedDigest = await computeSkillDirectoryDigest(plainDir);
+
+    // Git repo containing mode 120000 symlink entries (works on Windows without Developer Mode!)
+    const repoDir = join(root, "acme", "links-repo");
+    await mkdir(join(repoDir, "skills", "symlinked-skill", "references"), { recursive: true });
+    await mkdir(join(repoDir, "skills", "symlinked-skill", "nested"), { recursive: true });
+    await runGit(["init", "-b", "main"], repoDir);
+    await writeFile(join(repoDir, "skills", "symlinked-skill", "SKILL.md"), skillMd);
+    await writeFile(
+      join(repoDir, "skills", "symlinked-skill", "references", "canonical.md"),
+      canonicalContent,
+    );
+    await runGit(["add", "."], repoDir);
+    await stageGitSymlink(repoDir, "skills/symlinked-skill/references/alias.md", "canonical.md");
+    await stageGitSymlink(repoDir, "skills/symlinked-skill/nested/chained.md", "../references/alias.md");
+    await runGit(["commit", "-m", "add internal 120000 symlinks"], repoDir);
+
+    const installed = await installGitSkill(pathToFileURL(repoDir).href, paths);
+    expect(installed.skills).toHaveLength(1);
+    const item = installed.skills[0]!;
+    expect(item.integrity).toBe(expectedDigest);
+
+    // Materialized registry files must be regular files (NOT symlinks and NOT text stubs!)
+    const aliasStat = await lstat(join(item.registryPath, "references", "alias.md"));
+    const chainedStat = await lstat(join(item.registryPath, "nested", "chained.md"));
+    expect(aliasStat.isSymbolicLink()).toBe(false);
+    expect(aliasStat.isFile()).toBe(true);
+    expect(chainedStat.isSymbolicLink()).toBe(false);
+    expect(chainedStat.isFile()).toBe(true);
+    expect(await readFile(join(item.registryPath, "references", "alias.md"), "utf8")).toBe(
+      canonicalContent,
+    );
+    expect(await readFile(join(item.registryPath, "nested", "chained.md"), "utf8")).toBe(
+      canonicalContent,
+    );
+
+    // Verify invalid 120000 entries (dangling, cyclic, directory target, absolute) are rejected
+    for (const badCase of [
+      { name: "bad-dangling", links: [["skills/bad/broken.md", "./missing.md"]] },
+      { name: "bad-cycle", links: [["skills/bad/a", "b"], ["skills/bad/b", "a"]] },
+      { name: "bad-dir", links: [["skills/bad/dirlink", "references"]] },
+      { name: "bad-abs", links: [["skills/bad/abs.md", "/etc/passwd"]] },
+    ]) {
+      const badRepo = join(root, "acme", badCase.name);
+      await mkdir(badRepo, { recursive: true });
+      await runGit(["init", "-b", "main"], badRepo);
+      await writeSkillDir(join(badRepo, "skills", "bad"), { name: badCase.name });
+      await runGit(["add", "."], badRepo);
+      for (const [linkPath, target] of badCase.links) {
+        await stageGitSymlink(badRepo, linkPath!, target!);
+      }
+      await runGit(["commit", "-m", badCase.name], badRepo);
+      await expect(installGitSkill(pathToFileURL(badRepo).href, paths)).rejects.toThrow(/symlink/i);
+    }
+  });
+
+  test("preserves exact LF line endings with core.autocrlf=false even when global Git config enables core.autocrlf=true", async () => {
+    const root = await makeTempDir();
+    const paths = resolveCosplayPaths({ XDG_DATA_HOME: join(root, "xdg") }, join(root, "home"));
+
+    const repoDir = join(root, "acme", "lf-repo");
+    await mkdir(repoDir, { recursive: true });
+    await runGit(["init", "-b", "main"], repoDir);
+    const lfSkillMd = "---\nname: lf-skill\ndescription: Preserves LF verbatim\n---\n\nLine 1\nLine 2\n";
+    await mkdir(join(repoDir, "skills", "lf-skill"), { recursive: true });
+    await writeFile(join(repoDir, "skills", "lf-skill", "SKILL.md"), lfSkillMd, "utf8");
+    await runGit(["add", "."], repoDir);
+    await runGit(["commit", "-m", "lf commit"], repoDir);
+
+    const expectedDigest = await computeSkillDirectoryDigest(join(repoDir, "skills", "lf-skill"));
+
+    // Force GIT_CONFIG_GLOBAL with core.autocrlf=true in process.env during install
+    const fakeGlobalGitConfig = join(root, "gitconfig-autocrlf");
+    await writeFile(fakeGlobalGitConfig, "[core]\n\tautocrlf = true\n", "utf8");
+    const prevGlobalConfig = process.env.GIT_CONFIG_GLOBAL;
+    process.env.GIT_CONFIG_GLOBAL = fakeGlobalGitConfig;
+    try {
+      const result = await installGitSkill(pathToFileURL(repoDir).href, paths);
+      const item = result.skills[0]!;
+      expect(item.integrity).toBe(expectedDigest);
+      const installedBytes = await readFile(join(item.registryPath, "SKILL.md"), "utf8");
+      expect(installedBytes).toBe(lfSkillMd);
+      expect(installedBytes).not.toContain("\r\n");
+    } finally {
+      if (prevGlobalConfig === undefined) {
+        delete process.env.GIT_CONFIG_GLOBAL;
+      } else {
+        process.env.GIT_CONFIG_GLOBAL = prevGlobalConfig;
+      }
+    }
   });
 });

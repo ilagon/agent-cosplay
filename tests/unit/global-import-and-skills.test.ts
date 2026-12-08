@@ -1,6 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, mkdir, readdir, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import { resolveCosplayPaths, type CosplayPaths } from "../../src/config/paths.ts";
 import { loadCosplayConfig, loadProfile } from "../../src/config/load.ts";
@@ -15,22 +14,22 @@ import { disableSkill, enableSkill } from "../../src/skills/enable.ts";
 import { importGlobalSkills } from "../../src/skills/import-global.ts";
 import { loadSkillsLock, saveSkillsLockAtomic } from "../../src/skills/lockfile.ts";
 import { resolveProfileSkills, SkillResolutionError } from "../../src/skills/resolve.ts";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  createExecutableShim,
+  makeTempDirWithCleanup,
+} from "../helpers/process.ts";
 
+const IS_WINDOWS = process.platform === "win32";
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-t16-unit-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 async function makeEnv(): Promise<{ root: string; homeDir: string; paths: CosplayPaths }> {
@@ -39,7 +38,10 @@ async function makeEnv(): Promise<{ root: string; homeDir: string; paths: Cospla
   const xdgDataHome = join(root, "xdg-data");
   await mkdir(homeDir, { recursive: true });
   await mkdir(xdgDataHome, { recursive: true });
-  const paths = resolveCosplayPaths({ HOME: homeDir, XDG_DATA_HOME: xdgDataHome }, homeDir);
+  const paths = resolveCosplayPaths(
+    { HOME: homeDir, USERPROFILE: homeDir, XDG_DATA_HOME: xdgDataHome },
+    homeDir,
+  );
   await mkdir(paths.profilesDir, { recursive: true });
   await writeFile(
     paths.cosplayFile,
@@ -189,6 +191,48 @@ describe("importGlobalSkills", () => {
     expect(await readFile(profileYamlPath, "utf8")).toBe(originalProfileYaml);
   });
 
+  test("classifies Windows local paths (drive letters, backslashes, ~\\, UNC) in .skill-lock.json as local without fallback warnings", async () => {
+    const { homeDir, paths } = await makeEnv();
+    const agentsDir = join(homeDir, ".agents");
+    const agentsSkillsDir = join(agentsDir, "skills");
+    await mkdir(agentsSkillsDir, { recursive: true });
+
+    await writeSkillDir(agentsSkillsDir, "win-drive");
+    await writeSkillDir(agentsSkillsDir, "win-drive-rel");
+    await writeSkillDir(agentsSkillsDir, "win-tilde");
+    await writeSkillDir(agentsSkillsDir, "win-unc");
+    await writeSkillDir(agentsSkillsDir, "win-rel-bs");
+    await writeSkillDir(agentsSkillsDir, "win-dot-bs");
+
+    await writeFile(
+      join(agentsDir, ".skill-lock.json"),
+      JSON.stringify({
+        version: 3,
+        skills: {
+          "win-drive": { source: "C:\\Users\\alice\\skills\\win-drive" },
+          "win-drive-rel": { source: "D:skills\\win-drive-rel" },
+          "win-tilde": { source: "~\\skills\\win-tilde" },
+          "win-unc": { source: "\\\\server\\share\\skills\\win-unc" },
+          "win-rel-bs": { source: "local-dir\\win-rel-bs" },
+          "win-dot-bs": { source: ".\\skills\\win-dot-bs" },
+        },
+      }),
+      "utf8",
+    );
+
+    const result = await importGlobalSkills(paths);
+    expect(result.skillLockLoaded).toBe(true);
+    expect(result.warnings).toEqual([]);
+    expect(result.skills.map((s) => ({ id: s.id, package: s.package, lockSource: s.lockSource }))).toEqual([
+      { id: "local/win-dot-bs", package: "local", lockSource: ".\\skills\\win-dot-bs" },
+      { id: "local/win-drive", package: "local", lockSource: "C:\\Users\\alice\\skills\\win-drive" },
+      { id: "local/win-drive-rel", package: "local", lockSource: "D:skills\\win-drive-rel" },
+      { id: "local/win-rel-bs", package: "local", lockSource: "local-dir\\win-rel-bs" },
+      { id: "local/win-tilde", package: "local", lockSource: "~\\skills\\win-tilde" },
+      { id: "local/win-unc", package: "local", lockSource: "\\\\server\\share\\skills\\win-unc" },
+    ]);
+  });
+
   test("missing, unreadable, malformed, or unmappable .skill-lock.json falls back to local with a warning instead of failing", async () => {
     // 1. Missing .skill-lock.json
     const env1 = await makeEnv();
@@ -202,20 +246,28 @@ describe("importGlobalSkills", () => {
       { id: "local/alpha", package: "local" },
     ]);
 
-    // 2. Unreadable .skill-lock.json (chmod 0o000)
+    // 2. Unreadable .skill-lock.json (directory at lockfile path on all OSes; plus chmod 0o000 on POSIX)
     const env2 = await makeEnv();
     const agentsDir2 = join(env2.homeDir, ".agents");
     await writeSkillDir(join(agentsDir2, "skills"), "beta");
     const lockPath2 = join(agentsDir2, ".skill-lock.json");
-    await writeFile(lockPath2, '{"version":3,"skills":{}}', "utf8");
-    await chmod(lockPath2, 0o000);
-    try {
+    if (IS_WINDOWS) {
+      await mkdir(lockPath2, { recursive: true });
       const resUnreadable = await importGlobalSkills(env2.paths);
       expect(resUnreadable.skillLockLoaded).toBe(false);
       expect(resUnreadable.warnings.some((w) => w.code === "SKILL_LOCK_UNREADABLE")).toBe(true);
       expect(resUnreadable.skills.map((s) => s.id)).toEqual(["local/beta"]);
-    } finally {
-      await chmod(lockPath2, 0o644);
+    } else {
+      await writeFile(lockPath2, '{"version":3,"skills":{}}', "utf8");
+      await chmod(lockPath2, 0o000);
+      try {
+        const resUnreadable = await importGlobalSkills(env2.paths);
+        expect(resUnreadable.skillLockLoaded).toBe(false);
+        expect(resUnreadable.warnings.some((w) => w.code === "SKILL_LOCK_UNREADABLE")).toBe(true);
+        expect(resUnreadable.skills.map((s) => s.id)).toEqual(["local/beta"]);
+      } finally {
+        await chmod(lockPath2, 0o644);
+      }
     }
 
     // 3. Malformed JSON .skill-lock.json
@@ -329,13 +381,24 @@ describe("importGlobalSkills", () => {
     expect(updated.summary).toEqual({ total: 2, imported: 0, updated: 1, skipped: 1 });
     expect(updated.skills.find((s) => s.id === "local/helper")?.status).toBe("updated");
 
-    // Escaping symlink in a new skill fails closed before any write
+    // Unsafe entry (escaping symlink when OS supports symlinks, else invalid SKILL.md) fails closed before any write
     const lockBeforeUnsafe = await readFile(paths.skillsLockFile, "utf8");
     await writeFile(join(root, "outside.txt"), "secret\n", "utf8");
     const evilDir = await writeSkillDir(agentsSkillsDir, "evil");
-    await symlink(join(root, "outside.txt"), join(evilDir, "leak.txt"));
-
-    await expect(importGlobalSkills(paths)).rejects.toThrow(/symlink/i);
+    const createdEvilLink = await symlink(join(root, "outside.txt"), join(evilDir, "leak.txt"), "file")
+      .then(() => true)
+      .catch((err: NodeJS.ErrnoException) => {
+        if (IS_WINDOWS && (err.code === "EPERM" || err.code === "EACCES")) {
+          return false;
+        }
+        throw err;
+      });
+    if (createdEvilLink) {
+      await expect(importGlobalSkills(paths)).rejects.toThrow(/symlink/i);
+    } else {
+      await writeFile(join(evilDir, "SKILL.md"), "---\nname: ../escape\ndescription: bad\n---\n");
+      await expect(importGlobalSkills(paths)).rejects.toThrow(/name/i);
+    }
     expect(await readFile(paths.skillsLockFile, "utf8")).toBe(lockBeforeUnsafe);
     await rm(evilDir, { recursive: true, force: true });
 
@@ -365,7 +428,11 @@ describe("Cosplay global skills and post-import unmanaged skill behavior", () =>
     const { root, homeDir, paths } = await makeEnv();
     const projectDir = join(root, "project");
     await mkdir(projectDir, { recursive: true });
-    const env = { HOME: homeDir, XDG_DATA_HOME: join(root, "xdg-data") };
+    const env = buildIsolatedEnv({
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+      XDG_DATA_HOME: join(root, "xdg-data"),
+    });
 
     const agentsSkillsDir = join(homeDir, ".agents", "skills");
     await writeSkillDir(agentsSkillsDir, "grilling");
@@ -542,15 +609,20 @@ describe("Cosplay global skills and post-import unmanaged skill behavior", () =>
     await mkdir(binDir, { recursive: true });
     await mkdir(runtimeDir, { recursive: true });
 
-    const agyShim = join(binDir, "agy");
-    await writeFile(agyShim, "#!/bin/sh\necho '1.5.25'\n", "utf8");
-    await chmod(agyShim, 0o755);
+    const agyShim = await createExecutableShim({
+      dir: binDir,
+      name: "agy",
+      scriptContent: 'console.log("1.5.25");\n',
+    });
 
-    const env = {
-      PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
-      HOME: homeDir,
-      XDG_DATA_HOME: join(root, "xdg-data"),
-    };
+    const env = buildIsolatedEnv(
+      {
+        HOME: homeDir,
+        USERPROFILE: homeDir,
+        XDG_DATA_HOME: join(root, "xdg-data"),
+      },
+      { prependPath: [binDir] },
+    );
 
     const agentsSkillsDir = join(homeDir, ".agents", "skills");
     await writeSkillDir(agentsSkillsDir, "grilling");
@@ -625,7 +697,7 @@ describe("Cosplay global skills and post-import unmanaged skill behavior", () =>
     });
     await agyAdapter.prepare({
       sessionId: "test-session",
-      installation: { id: "agy", executable: agyShim, version: "1.5.25" },
+      installation: { id: "agy", executable: agyShim.executablePath, version: "1.5.25" },
       profile,
       projectRealPath: projectDir,
       runtimeDir,
