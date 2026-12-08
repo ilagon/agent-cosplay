@@ -1,7 +1,8 @@
 import { describe, expect, test } from "bun:test";
 import { spawn } from "node:child_process";
-import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
+import { lstat, mkdir, mkdtemp, readdir, readFile, realpath, writeFile } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import { removeDirectoryWithRetry } from "../../src/config/atomic.ts";
 import { isWindowsPlatform, pathsEqual, resolveHomeDir } from "../../src/config/platform.ts";
 import { ClaudeCodeAdapter } from "../../src/harnesses/claude.ts";
 import { resolveExecutable, runCapturedProcess } from "../../src/runtime/process.ts";
@@ -435,9 +436,9 @@ describe("Compiled binary native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)"
         expect(gitStatus.exitCode).toBe(0);
         expect(gitStatus.stdout).toBe("");
       } finally {
-        await rm(fixtureRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        await removeDirectoryWithRetry(fixtureRoot, { maxRetries: 15, retryDelay: 100 });
         for (const dirToClean of transcriptProjectDirsToClean) {
-          await rm(dirToClean, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+          await removeDirectoryWithRetry(dirToClean, { maxRetries: 15, retryDelay: 100 });
         }
       }
     },
@@ -578,7 +579,7 @@ describe("Compiled binary native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)"
           geminiConfigBefore,
         );
       } finally {
-        await rm(fixtureRoot, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
+        await removeDirectoryWithRetry(fixtureRoot, { maxRetries: 15, retryDelay: 100 });
       }
     },
     120_000,

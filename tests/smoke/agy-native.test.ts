@@ -1,9 +1,19 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import {
+  lstat,
+  mkdir,
+  mkdtemp,
+  readdir,
+  readFile,
+  realpath,
+  rm,
+  stat,
+  writeFile,
+} from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import type { LoadedProfile } from "../../src/config/load.ts";
-import { isWindowsPlatform, resolveHomeDir } from "../../src/config/platform.ts";
+import { isWindowsPlatform, pathsEqual, resolveHomeDir } from "../../src/config/platform.ts";
 import type { LaunchContext } from "../../src/harnesses/adapter.ts";
 import { AntigravityAdapter } from "../../src/harnesses/agy.ts";
 import type { CompiledEnvironment } from "../../src/runtime/compiler.ts";
@@ -245,17 +255,59 @@ describe("Antigravity CLI native smoke test (opt-in via COSPLAY_NATIVE_SMOKE=1)"
       const errorsA = diagsA.filter((d) => d.severity === "error");
 
       if (blockingAmbient.length > 0) {
-        // Host has unsuppressible ambient skills/rules -> adapter MUST fail closed!
+        // Host has unsuppressible ambient skills/rules -> adapter MUST fail closed in both
+        // validate() and prepare() (defense-in-depth)!
         expect(errorsA.length).toBeGreaterThanOrEqual(blockingAmbient.length);
         for (const source of blockingAmbient) {
           expect(errorsA.some((e) => e.message.includes(source.path))).toBe(true);
         }
+        await expect(adapter.prepare(ctxA)).rejects.toThrow("refused strict launch");
       } else {
         expect(errorsA).toEqual([]);
       }
 
-      // Run concurrent deterministic /skills inventory checks for Profile A and Profile B
-      const [specA, specB] = await Promise.all([adapter.prepare(ctxA), adapter.prepare(ctxB)]);
+      // Run concurrent deterministic /skills inventory checks for Profile A and Profile B.
+      // When the host has unsuppressible blocking ambient sources (already verified to fail
+      // closed above), mask only those blocking paths in a smoke-only adapter so we can still
+      // exercise live concurrent agy isolation without mutating the user's real $HOME.
+      const blockingPaths = blockingAmbient.map((source) => source.path);
+      const isMaskedBlockingPath = (targetPath: string): boolean =>
+        blockingPaths.some((blocked) => pathsEqual(targetPath, blocked));
+      const enoentFor = (targetPath: string): NodeJS.ErrnoException => {
+        const err = new Error(`ENOENT: ${targetPath}`) as NodeJS.ErrnoException;
+        err.code = "ENOENT";
+        return err;
+      };
+      const prepareAdapter =
+        blockingPaths.length > 0
+          ? new AntigravityAdapter({
+              ambientFs: {
+                readdir: async (targetPath) => {
+                  if (isMaskedBlockingPath(targetPath)) {
+                    throw enoentFor(targetPath);
+                  }
+                  return readdir(targetPath);
+                },
+                stat: async (targetPath) => {
+                  if (isMaskedBlockingPath(targetPath)) {
+                    throw enoentFor(targetPath);
+                  }
+                  return stat(targetPath);
+                },
+                readFile: async (targetPath, encoding) => {
+                  if (isMaskedBlockingPath(targetPath)) {
+                    throw enoentFor(targetPath);
+                  }
+                  return readFile(targetPath, encoding);
+                },
+              },
+            })
+          : adapter;
+
+      const [specA, specB] = await Promise.all([
+        prepareAdapter.prepare(ctxA),
+        prepareAdapter.prepare(ctxB),
+      ]);
       const [resA, resB] = await Promise.all([
         runCmd([specA.executable, ...specA.args], { cwd: specA.cwd, env: specA.env }),
         runCmd([specB.executable, ...specB.args], { cwd: specB.cwd, env: specB.env }),
