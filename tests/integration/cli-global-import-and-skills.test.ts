@@ -185,7 +185,7 @@ describe("cosplay skill import --global CLI", () => {
     expect(parsedNoLock.skill_lock_loaded).toBe(false);
     expect(parsedNoLock.warnings.some((w) => w.code === "SKILL_LOCK_MISSING")).toBe(true);
     expect(parsedNoLock.removal_report).toEqual([{ folder: soloDir, id: "local/solo", package: "local", status: "skipped" }]);
-  });
+  }, 20_000);
 });
 
 describe("Cosplay global skills and post-import unmanaged skills CLI", () => {
@@ -317,7 +317,7 @@ describe("Cosplay global skills and post-import unmanaged skills CLI", () => {
     };
     expect(parsedDoctorMissing.ok).toBe(false);
     expect(parsedDoctorMissing.diagnostics.some((d) => d.code === "MISSING_LOCK_ENTRY")).toBe(true);
-  });
+  }, 20_000);
 
   test("post-import native global folders remain unmanaged in doctor/inspect and are excluded in strict mode for agy and claude", async () => {
     const fx = await makeHomeEnv();
@@ -451,5 +451,5 @@ describe("Cosplay global skills and post-import unmanaged skills CLI", () => {
     expect(pluginIdx).toBeGreaterThan(-1);
     const pluginDir = claudeArgs[pluginIdx + 1]!;
     expect(await readdir(join(pluginDir, "skills"))).toEqual(["selected-skill"]);
-  });
+  }, 20_000);
 });

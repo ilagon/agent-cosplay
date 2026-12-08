@@ -1,4 +1,4 @@
-import { spawn } from "node:child_process";
+import { spawn, spawnSync } from "node:child_process";
 import { chmod, mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
@@ -214,4 +214,30 @@ export function runCliSubprocess(
   } = {},
 ): Promise<SubprocessResult> {
   return runSubprocess(process.execPath, [CLI_ENTRY, ...args], options);
+}
+
+/**
+ * Returns the Windows 8.3 short path for an existing filesystem path, or `null`
+ * on non-Windows platforms or volumes where 8.3 short names are disabled.
+ */
+export function getWindowsShortPath(targetPath: string): string | null {
+  if (process.platform !== "win32") {
+    return null;
+  }
+  const comspec = process.env.COMSPEC || "cmd.exe";
+  const escaped = targetPath.replaceAll('"', '""');
+  const res = spawnSync(
+    comspec,
+    ["/d", "/s", "/c", `"for %I in ("${escaped}") do @echo %~sI"`],
+    {
+      encoding: "utf8",
+      shell: false,
+      windowsVerbatimArguments: true,
+    },
+  );
+  if (res.error || res.status !== 0) {
+    return null;
+  }
+  const shortPath = (res.stdout ?? "").trim();
+  return shortPath.length > 0 ? shortPath : null;
 }

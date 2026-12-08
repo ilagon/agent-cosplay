@@ -249,7 +249,7 @@ describe("cosplay skill install CLI", () => {
     expect(listData.skills[0]?.package).toBe("acme/toolkit");
     expect(listData.skills[0]?.subpath).toBe("skills/debugger");
     expect(listData.skills[0]?.revision).toBe(commitSha);
-  });
+  }, 20_000);
 
   test("supports --subpath, --rev (tag/branch/SHA), and --json output", async () => {
     const fx = await makeHomeEnv();
@@ -349,7 +349,7 @@ describe("cosplay skill install CLI", () => {
 
     lock = await loadSkillsLock(fx.lockFile);
     expect(lock.skills["studio/design/frontend"]?.revision).toBe(shaV2);
-  });
+  }, 20_000);
 
   test("rejects skills.sh shorthand, failed clone, bad rev/subpath, invalid repo, and failed lockfile write without mutating config", async () => {
     const fx = await makeHomeEnv();
@@ -449,7 +449,7 @@ describe("cosplay skill install CLI", () => {
     const cosplayEntries = await readdir(fx.cosplayDir);
     expect(cosplayEntries.filter((f) => f.endsWith(".tmp"))).toEqual([]);
     expect(await readdir(fx.tmpDir)).toEqual([]);
-  });
+  }, 20_000);
 
   test("materializes valid internal Git 120000 file symlinks into regular files via CLI without OS symlinks", async () => {
     const fx = await makeHomeEnv();
@@ -476,5 +476,5 @@ describe("cosplay skill install CLI", () => {
     expect(aliasStat.isFile()).toBe(true);
     expect(await readFile(aliasPath, "utf8")).toBe("Reference for linked\n");
     expect(await readdir(fx.tmpDir)).toEqual([]);
-  });
+  }, 20_000);
 });

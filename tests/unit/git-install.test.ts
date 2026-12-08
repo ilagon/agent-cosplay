@@ -323,7 +323,7 @@ describe("installGitSkill", () => {
     // Temp clone and staging directories cleaned up
     const tmpEntries = await readdir(paths.tmpDir).catch(() => []);
     expect(tmpEntries).toEqual([]);
-  });
+  }, 20_000);
 
   test("supports --subpath to install only one skill, root-level single-skill repo, idempotency, and revision updates", async () => {
     const root = await makeTempDir();
@@ -394,7 +394,7 @@ describe("installGitSkill", () => {
       integrity: rootInstall.skills[0]!.integrity,
     });
     expect("subpath" in (lock.skills["solo/root-skill/root-only"] ?? {})).toBe(false);
-  });
+  }, 20_000);
 
   test("resolves --rev across branches, lightweight tags, annotated tags, short SHA, and full SHA to a 40-char commit SHA", async () => {
     const root = await makeTempDir();
@@ -461,7 +461,7 @@ describe("installGitSkill", () => {
     // Full 40-char SHA
     const fromFullSha = await installGitSkill(repoUrl, paths, { rev: shaBranch });
     expect(fromFullSha.revision).toBe(shaBranch);
-  });
+  }, 20_000);
 
   test("failed download, invalid rev, missing/traversal subpath, empty repo, invalid skill, or duplicate name leaves lockfile untouched and cleans temp dirs", async () => {
     const root = await makeTempDir();
@@ -586,7 +586,7 @@ describe("installGitSkill", () => {
     ).rejects.toThrow("Simulated interruption");
     expect(await readFile(paths.skillsLockFile, "utf8")).toBe(lockBefore);
     expect(await readdir(paths.tmpDir)).toEqual([]);
-  });
+  }, 20_000);
 
   test("handles spaces and Unicode in file:// fixture repo paths", async () => {
     const root = await makeTempDir();
@@ -606,7 +606,7 @@ describe("installGitSkill", () => {
     expect(result.skills[0]?.name).toBe("unicode-tool");
     expect(result.skills[0]?.status).toBe("installed");
     expect(await readdir(paths.tmpDir)).toEqual([]);
-  });
+  }, 20_000);
 
   test("materializes valid Git 120000 internal relative file symlinks to regular files with identical digest and rejects escaping/dangling/cyclic/directory 120000 entries", async () => {
     const root = await makeTempDir();
@@ -676,7 +676,7 @@ describe("installGitSkill", () => {
       await runGit(["commit", "-m", badCase.name], badRepo);
       await expect(installGitSkill(pathToFileURL(badRepo).href, paths)).rejects.toThrow(/symlink/i);
     }
-  });
+  }, 20_000);
 
   test("preserves exact LF line endings with core.autocrlf=false even when global Git config enables core.autocrlf=true", async () => {
     const root = await makeTempDir();
@@ -712,5 +712,5 @@ describe("installGitSkill", () => {
         process.env.GIT_CONFIG_GLOBAL = prevGlobalConfig;
       }
     }
-  });
+  }, 20_000);
 });

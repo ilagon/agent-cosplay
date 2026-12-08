@@ -18,6 +18,7 @@ import {
   buildIsolatedEnv,
   cleanupTempDirs,
   createExecutableShim,
+  getWindowsShortPath,
   makeTempDirWithCleanup,
 } from "../helpers/process.ts";
 
@@ -555,6 +556,20 @@ describe("isDirectExecution", () => {
       const binLink = join(dir, "cosplay-bin");
       await symlink(scriptPath, binLink);
       expect(isDirectExecution(moduleUrl, ["node", binLink])).toBe(true);
+    }
+
+    // Windows 8.3 short paths (e.g. RUNNER~1 vs runneradmin) must match long paths
+    if (process.platform === "win32") {
+      const longDir = join(dir, "longusernamefolder");
+      await mkdir(longDir, { recursive: true });
+      const longScript = join(longDir, "cli.mjs");
+      await writeFile(longScript, "export {};\n", "utf8");
+      const shortDir = getWindowsShortPath(longDir);
+      if (shortDir && shortDir.toLowerCase() !== longDir.toLowerCase()) {
+        const shortScript = join(shortDir, "cli.mjs");
+        expect(isDirectExecution(pathToFileURL(longScript).href, ["node", shortScript])).toBe(true);
+        expect(isDirectExecution(pathToFileURL(shortScript).href, ["node", longScript])).toBe(true);
+      }
     }
   });
 });

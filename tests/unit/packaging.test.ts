@@ -1,10 +1,11 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { mkdir, readFile, stat, writeFile } from "node:fs/promises";
+import { mkdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
 import { delimiter, join } from "node:path";
 import { pathToFileURL } from "node:url";
 import {
   buildIsolatedEnv,
   cleanupTempDirs,
+  getWindowsShortPath,
   makeTempDirWithCleanup,
   REPO_ROOT,
   runSubprocess,
@@ -174,5 +175,35 @@ describe("Node.js distribution smoke helper guards", () => {
     ).not.toThrow();
 
     expect(() => smokeMod.validatePackedFiles(["package.json", "src/cli/index.ts"])).toThrow();
+  });
+
+  test("resolveRealPathSync and pathsMatch canonicalize Windows 8.3 short paths and handle OS casing", async () => {
+    const smokeMod = (await import(
+      pathToFileURL(join(REPO_ROOT, "scripts/smoke-node-dist.mjs")).href
+    )) as {
+      resolveRealPathSync: (targetPath: string) => string;
+      pathsMatch: (a: string, b: string, platform?: NodeJS.Platform) => boolean;
+    };
+
+    expect(
+      smokeMod.pathsMatch("C:\\Users\\Alice\\App", "c:/users/alice/app", "win32"),
+    ).toBe(true);
+    expect(smokeMod.pathsMatch("/tmp/App", "/tmp/app", "linux")).toBe(false);
+    expect(smokeMod.pathsMatch("/tmp/App", "/tmp/App", "darwin")).toBe(true);
+
+    const dir = await makeTempDirWithCleanup(tempDirs, "cosplay-shortpath-");
+    const longDir = join(dir, "longrunneradminfolder");
+    await mkdir(longDir, { recursive: true });
+    const canonicalLong = await realpath(longDir);
+
+    expect(smokeMod.pathsMatch(smokeMod.resolveRealPathSync(longDir), canonicalLong)).toBe(true);
+
+    if (process.platform === "win32") {
+      const shortDir = getWindowsShortPath(longDir);
+      if (shortDir && shortDir.toLowerCase() !== canonicalLong.toLowerCase()) {
+        const resolvedFromShort = smokeMod.resolveRealPathSync(shortDir);
+        expect(smokeMod.pathsMatch(resolvedFromShort, canonicalLong, "win32")).toBe(true);
+      }
+    }
   });
 });

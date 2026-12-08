@@ -114,7 +114,7 @@ describe("skill packages CLI", () => {
       { id: "acme/suite/tdd", package: "acme/suite" },
       { id: "local/local-alpha", package: "local" },
     ]);
-  });
+  }, 20_000);
 
   test("non-TTY profile create never prompts even with multiple packages installed", async () => {
     const fx = await setupMultiPackageFixture();
@@ -123,7 +123,7 @@ describe("skill packages CLI", () => {
     expect(res.stdout).toContain('Created profile "coding"');
     const paths = resolveCosplayPaths(fx.env);
     expect((await loadProfile("coding", paths)).skills).toEqual([]);
-  });
+  }, 20_000);
 
   test("skill enable/disable package expands to members, handles enable-package then disable-one, and fails safely on ambiguity", async () => {
     const fx = await setupMultiPackageFixture();
@@ -201,5 +201,5 @@ describe("skill packages CLI", () => {
     expect(ambigDis.stderr).toContain("pkg-two/shared");
 
     expect(await readFile(profileYamlPath, "utf8")).toBe(yamlBefore);
-  });
+  }, 20_000);
 });

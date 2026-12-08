@@ -120,7 +120,9 @@ function safeRealpath(targetPath: string, platform: NodeJS.Platform): string {
   const pathMod = getPathModule(platform);
   if (platform === process.platform) {
     try {
-      return realpathSync(targetPath);
+      return typeof realpathSync.native === "function"
+        ? realpathSync.native(targetPath)
+        : realpathSync(targetPath);
     } catch {
       // Virtual filesystems (e.g. bun build --compile $bunfs / ~BUN) or missing paths
       return pathMod.resolve(targetPath);

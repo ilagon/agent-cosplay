@@ -259,8 +259,17 @@ function buildBunFreeRuntimePath(globalBinDir, shimBinDir, nodeOnlyBinDir) {
   return runtimePath;
 }
 
-function pathsMatch(a, b) {
-  return process.platform === "win32" ? a.toLowerCase() === b.toLowerCase() : a === b;
+export function resolveRealPathSync(targetPath) {
+  return typeof realpathSync.native === "function"
+    ? realpathSync.native(targetPath)
+    : realpathSync(targetPath);
+}
+
+export function pathsMatch(a, b, platform = process.platform) {
+  if (platform === "win32") {
+    return a.replaceAll("/", "\\").toLowerCase() === b.replaceAll("/", "\\").toLowerCase();
+  }
+  return a === b;
 }
 
 function makeTreeWritableSync(rootDir) {
@@ -479,7 +488,7 @@ export function runNodeDistributionSmoke() {
     // 6. Verify shim execution & session manifest
     assert.ok(existsSync(recordPath), "Expected claude shim to write execution record");
     const record = JSON.parse(readFileSync(recordPath, "utf8"));
-    const projectReal = realpathSync(projectDir);
+    const projectReal = resolveRealPathSync(projectDir);
     assert.ok(
       pathsMatch(record.cwd, projectReal),
       `Expected cwd ${record.cwd} to match ${projectReal}`,
