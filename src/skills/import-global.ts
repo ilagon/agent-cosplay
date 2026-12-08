@@ -1,6 +1,7 @@
 import { lstat, readdir, readFile, stat } from "node:fs/promises";
 import { join } from "node:path";
 import type { CosplayPaths } from "../config/paths.ts";
+import { isUncPath, isWindowsDrivePath } from "../config/platform.ts";
 import type { LocalSkillPreImportInfo } from "./import.ts";
 import { parseGitSkillSource } from "./install.ts";
 import {
@@ -91,13 +92,21 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
 }
 
 function isLocalFilesystemPath(raw: string): boolean {
-  return (
+  if (
     raw === "." ||
     raw === "~" ||
     raw.startsWith("/") ||
+    raw.startsWith("\\") ||
     raw.startsWith("./") ||
-    raw.startsWith("~/")
-  );
+    raw.startsWith(".\\") ||
+    raw.startsWith("~/") ||
+    raw.startsWith("~\\") ||
+    isWindowsDrivePath(raw) ||
+    isUncPath(raw)
+  ) {
+    return true;
+  }
+  return raw.includes("\\") && raw !== ".." && !raw.startsWith("..\\");
 }
 
 function tryMapShorthandPackage(raw: string): string | null {
@@ -187,6 +196,10 @@ function mapSkillLockEntryToPackageId(
 
   if (isLocalFilesystemPath(rawSource)) {
     return { packageId: "local", lockSource: rawSource };
+  }
+
+  if (rawSource.length === 0 && isLocalFilesystemPath(rawSourceUrl)) {
+    return { packageId: "local", lockSource: rawSourceUrl };
   }
 
   if (rawSource.length > 0 || rawSourceUrl.length > 0) {

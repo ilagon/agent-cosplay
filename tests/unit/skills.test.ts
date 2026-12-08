@@ -1,4 +1,5 @@
 import { afterEach, describe, expect, test } from "bun:test";
+import { createHash } from "node:crypto";
 import { chmod, lstat, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { basename, join } from "node:path";
@@ -8,6 +9,21 @@ import { importLocalSkill, type LocalSkillPreImportInfo } from "../../src/skills
 import { listSkills } from "../../src/skills/list.ts";
 import { loadSkillsLock, saveSkillsLockAtomic } from "../../src/skills/lockfile.ts";
 import { inspectSkillDirectory, validateSkillFrontmatter } from "../../src/skills/validate.ts";
+
+const IS_WINDOWS = process.platform === "win32";
+
+async function tryCreateFileSymlink(target: string, linkPath: string): Promise<boolean> {
+  try {
+    await symlink(target, linkPath, "file");
+    return true;
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (IS_WINDOWS && (code === "EPERM" || code === "EACCES")) {
+      return false;
+    }
+    throw err;
+  }
+}
 
 const tempDirs: string[] = [];
 
@@ -28,8 +44,11 @@ afterEach(async () => {
 
 describe("resolveCosplayPaths skillsLockFile", () => {
   test("places skills.lock.yaml under ~/.cosplay", () => {
-    const paths = resolveCosplayPaths({}, "/tmp/fake-home");
-    expect(paths.skillsLockFile).toBe("/tmp/fake-home/.cosplay/skills.lock.yaml");
+    const posixPaths = resolveCosplayPaths({}, "/tmp/fake-home", "linux");
+    expect(posixPaths.skillsLockFile).toBe("/tmp/fake-home/.cosplay/skills.lock.yaml");
+
+    const winPaths = resolveCosplayPaths({}, "C:\\Users\\alice", "win32");
+    expect(winPaths.skillsLockFile).toBe("C:\\Users\\alice\\.cosplay\\skills.lock.yaml");
   });
 });
 
@@ -138,16 +157,57 @@ describe("inspectSkillDirectory and computeSkillDirectoryDigest", () => {
     expect(inspectionA.integrity).toBe(inspectionB.integrity);
     expect(await computeSkillDirectoryDigest(dirA)).toBe(inspectionA.integrity);
 
-    // Changing executable bit changes the digest
+    // Independent spec-based digest check (ADR-0003: normalized POSIX path, byte length, raw bytes, NO execFlag)
+    const specHash = createHash("sha256");
+    const addFile = (rel: string, bytes: Buffer | Uint8Array) => {
+      specHash.update(`file\0${rel}\0${bytes.byteLength}\0`, "utf8");
+      specHash.update(bytes);
+      specHash.update("\n", "utf8");
+    };
+    const addDir = (rel: string) => {
+      specHash.update(`dir\0${rel}\0\n`, "utf8");
+    };
+    // Sorted by code points: SKILL.md, assets, assets/icon.bin, empty-dir, references, references/guide.md, scripts, scripts/helper.py, scripts/run.sh
+    addFile("SKILL.md", Buffer.from(skillMd, "utf8"));
+    addDir("assets");
+    addFile("assets/icon.bin", binaryAsset);
+    addDir("empty-dir");
+    addDir("references");
+    addFile("references/guide.md", Buffer.from(refMd, "utf8"));
+    addDir("scripts");
+    addFile("scripts/helper.py", Buffer.from(helperPy, "utf8"));
+    addFile("scripts/run.sh", Buffer.from(scriptSh, "utf8"));
+    expect(inspectionA.integrity).toBe(`sha256:${specHash.digest("hex")}`);
+
+    // Changing POSIX executable bit must NOT change the digest (portable across Windows/Linux/macOS)
     await chmod(join(dirB, "scripts", "run.sh"), 0o644);
     const digestAfterChmod = await computeSkillDirectoryDigest(dirB);
-    expect(digestAfterChmod).not.toBe(inspectionA.integrity);
+    expect(digestAfterChmod).toBe(inspectionA.integrity);
 
     // Changing content changes the digest
     await chmod(join(dirB, "scripts", "run.sh"), 0o755);
     await writeFile(join(dirB, "references", "guide.md"), "Modified guide.\n");
     const digestAfterEdit = await computeSkillDirectoryDigest(dirB);
     expect(digestAfterEdit).not.toBe(inspectionA.integrity);
+  });
+
+  test("detects Windows script extensions (.ps1, .bat, .cmd) as executable scripts", async () => {
+    const dir = await makeTempDir();
+    await mkdir(join(dir, "tools"), { recursive: true });
+    await writeFile(
+      join(dir, "SKILL.md"),
+      "---\nname: win-scripts\ndescription: Has Windows scripts.\n---\n# Win\n",
+    );
+    await writeFile(join(dir, "tools", "setup.ps1"), "Write-Host 'hi'\n");
+    await writeFile(join(dir, "tools", "run.cmd"), "@echo off\r\necho hi\r\n");
+    await writeFile(join(dir, "tools", "helper.bat"), "@echo off\r\n");
+
+    const inspection = await inspectSkillDirectory(dir);
+    expect(inspection.executableScripts).toEqual([
+      "tools/helper.bat",
+      "tools/run.cmd",
+      "tools/setup.ps1",
+    ]);
   });
 
   test("reports zero executable scripts for a pure markdown and asset skill", async () => {
@@ -182,64 +242,134 @@ describe("inspectSkillDirectory and computeSkillDirectoryDigest", () => {
     await expect(inspectSkillDirectory(dir)).rejects.toThrow(/SKILL\.md/);
   });
 
-  test("rejects relative, absolute, chained, dangling, and cyclic escaping symlinks", async () => {
+  test("rejects relative, absolute, Windows-path, chained, dangling, cyclic, and directory symlinks (OS and Git 120000 stubs)", async () => {
     const root = await makeTempDir();
     const outsideFile = join(root, "secret.txt");
     await writeFile(outsideFile, "TOP_SECRET\n");
 
     async function makeBaseSkill(name: string): Promise<string> {
       const dir = join(root, name);
-      await mkdir(dir, { recursive: true });
+      await mkdir(join(dir, "references"), { recursive: true });
       await writeFile(
         join(dir, "SKILL.md"),
         `---\nname: ${name}\ndescription: Test skill\n---\n# Test\n`,
       );
+      await writeFile(join(dir, "references", "real.md"), "real\n");
       return dir;
     }
 
-    // Relative escaping symlink
+    // 1. Portable Git 120000 text-stub validation (runs unconditionally on Windows, Linux, and macOS)
+    const stubCases: Array<{
+      name: string;
+      files: Record<string, string>;
+      gitSymlinks: string[];
+    }> = [
+      { name: "stub-rel-escape", files: { "leak.txt": "../secret.txt" }, gitSymlinks: ["leak.txt"] },
+      { name: "stub-win-rel-escape", files: { "leak.txt": "..\\secret.txt" }, gitSymlinks: ["leak.txt"] },
+      { name: "stub-abs-posix", files: { "abs.txt": "/etc/passwd" }, gitSymlinks: ["abs.txt"] },
+      { name: "stub-abs-win-drive", files: { "abs.txt": "C:\\Windows\\win.ini" }, gitSymlinks: ["abs.txt"] },
+      { name: "stub-win-drive-rel", files: { "abs.txt": "C:secret.txt" }, gitSymlinks: ["abs.txt"] },
+      { name: "stub-abs-unc", files: { "abs.txt": "\\\\server\\share\\secret.txt" }, gitSymlinks: ["abs.txt"] },
+      { name: "stub-abs-bslash", files: { "abs.txt": "\\secret.txt" }, gitSymlinks: ["abs.txt"] },
+      {
+        name: "stub-chain-escape",
+        files: { hop1: "../secret.txt", hop2: "./hop1" },
+        gitSymlinks: ["hop1", "hop2"],
+      },
+      { name: "stub-dangling", files: { "broken.txt": "./does-not-exist.txt" }, gitSymlinks: ["broken.txt"] },
+      { name: "stub-cycle", files: { a: "b", b: "a" }, gitSymlinks: ["a", "b"] },
+      { name: "stub-dir-target", files: { "dirlink": "references" }, gitSymlinks: ["dirlink"] },
+    ];
+
+    for (const c of stubCases) {
+      const skillDir = await makeBaseSkill(c.name);
+      for (const [rel, content] of Object.entries(c.files)) {
+        await writeFile(join(skillDir, ...rel.split("/")), content, "utf8");
+      }
+      await expect(
+        inspectSkillDirectory(skillDir, { gitSymlinkRelPaths: new Set(c.gitSymlinks) }),
+      ).rejects.toThrow(/symlink/i);
+    }
+
+    // 2. Real OS symlinks when supported by the OS (always on Linux/macOS; on Windows when Developer Mode enabled)
     const relSkill = await makeBaseSkill("rel-escape");
-    await symlink("../secret.txt", join(relSkill, "leak.txt"));
-    await expect(inspectSkillDirectory(relSkill)).rejects.toThrow(/symlink/i);
+    const canSymlink = await tryCreateFileSymlink("../secret.txt", join(relSkill, "leak.txt"));
+    if (canSymlink) {
+      await expect(inspectSkillDirectory(relSkill)).rejects.toThrow(/symlink/i);
 
-    // Absolute symlink
-    const absSkill = await makeBaseSkill("abs-escape");
-    await symlink(outsideFile, join(absSkill, "abs-leak.txt"));
-    await expect(inspectSkillDirectory(absSkill)).rejects.toThrow(/symlink/i);
+      const absSkill = await makeBaseSkill("abs-escape");
+      await symlink(outsideFile, join(absSkill, "abs-leak.txt"), "file");
+      await expect(inspectSkillDirectory(absSkill)).rejects.toThrow(/symlink/i);
 
-    // Chained symlink escaping root
-    const chainSkill = await makeBaseSkill("chain-escape");
-    await symlink("../secret.txt", join(chainSkill, "hop1"));
-    await symlink("./hop1", join(chainSkill, "hop2"));
-    await expect(inspectSkillDirectory(chainSkill)).rejects.toThrow(/symlink/i);
+      const chainSkill = await makeBaseSkill("chain-escape");
+      await symlink("../secret.txt", join(chainSkill, "hop1"), "file");
+      await symlink("./hop1", join(chainSkill, "hop2"), "file");
+      await expect(inspectSkillDirectory(chainSkill)).rejects.toThrow(/symlink/i);
 
-    // Dangling symlink
-    const danglingSkill = await makeBaseSkill("dangling-link");
-    await symlink("./does-not-exist.txt", join(danglingSkill, "broken.txt"));
-    await expect(inspectSkillDirectory(danglingSkill)).rejects.toThrow(/symlink/i);
+      const danglingSkill = await makeBaseSkill("dangling-link");
+      await symlink("./does-not-exist.txt", join(danglingSkill, "broken.txt"), "file");
+      await expect(inspectSkillDirectory(danglingSkill)).rejects.toThrow(/symlink/i);
 
-    // Cyclic symlink
-    const cycleSkill = await makeBaseSkill("cycle-link");
-    await symlink("b", join(cycleSkill, "a"));
-    await symlink("a", join(cycleSkill, "b"));
-    await expect(inspectSkillDirectory(cycleSkill)).rejects.toThrow(/symlink/i);
+      const cycleSkill = await makeBaseSkill("cycle-link");
+      await symlink("b", join(cycleSkill, "a"), "file");
+      await symlink("a", join(cycleSkill, "b"), "file");
+      await expect(inspectSkillDirectory(cycleSkill)).rejects.toThrow(/symlink/i);
+
+      const dirLinkSkill = await makeBaseSkill("dir-link");
+      await symlink("references", join(dirLinkSkill, "ref-dir"), IS_WINDOWS ? "junction" : "dir");
+      await expect(inspectSkillDirectory(dirLinkSkill)).rejects.toThrow(/symlink/i);
+    }
   });
 
-  test("accepts safe internal relative symlink inside skill directory", async () => {
-    const dir = await makeTempDir();
-    await mkdir(join(dir, "references"), { recursive: true });
-    await writeFile(
-      join(dir, "SKILL.md"),
-      "---\nname: internal-link\ndescription: Skill with safe internal symlink.\n---\n# Internal\n",
-    );
-    await writeFile(join(dir, "references", "canonical.md"), "Canonical content\n");
-    await symlink("canonical.md", join(dir, "references", "alias.md"));
+  test("dereferences valid internal relative file symlinks (including backslash targets and chained internal links) into regular files with identical digest", async () => {
+    const root = await makeTempDir();
 
-    const inspection = await inspectSkillDirectory(dir);
-    expect(inspection.frontmatter.name).toBe("internal-link");
-    expect(inspection.entries.some((e) => e.relPath === "references/alias.md" && e.kind === "symlink")).toBe(
-      true,
-    );
+    // Baseline copy where alias.md and nested/chain.md are ordinary regular files
+    const plainDir = join(root, "plain-skill");
+    await mkdir(join(plainDir, "references"), { recursive: true });
+    await mkdir(join(plainDir, "nested"), { recursive: true });
+    const skillMd =
+      "---\nname: internal-link\ndescription: Skill with safe internal symlink.\n---\n# Internal\n";
+    const canonicalBody = "Canonical content\nLine 2\n";
+    await writeFile(join(plainDir, "SKILL.md"), skillMd);
+    await writeFile(join(plainDir, "references", "canonical.md"), canonicalBody);
+    await writeFile(join(plainDir, "references", "alias.md"), canonicalBody);
+    await writeFile(join(plainDir, "nested", "chain.md"), canonicalBody);
+    const plainInspection = await inspectSkillDirectory(plainDir);
+
+    // Git 120000 stub version (using both `/` and Windows `\` target separators + chained internal link)
+    const stubDir = join(root, "stub-skill");
+    await mkdir(join(stubDir, "references"), { recursive: true });
+    await mkdir(join(stubDir, "nested"), { recursive: true });
+    await writeFile(join(stubDir, "SKILL.md"), skillMd);
+    await writeFile(join(stubDir, "references", "canonical.md"), canonicalBody);
+    await writeFile(join(stubDir, "references", "alias.md"), "canonical.md");
+    await writeFile(join(stubDir, "nested", "chain.md"), "..\\references\\alias.md");
+
+    const stubInspection = await inspectSkillDirectory(stubDir, {
+      gitSymlinkRelPaths: new Set(["references/alias.md", "nested/chain.md"]),
+    });
+    expect(stubInspection.frontmatter.name).toBe("internal-link");
+    expect(stubInspection.entries.every((e) => e.kind === "dir" || e.kind === "file")).toBe(true);
+    const aliasEntry = stubInspection.entries.find((e) => e.relPath === "references/alias.md");
+    const chainEntry = stubInspection.entries.find((e) => e.relPath === "nested/chain.md");
+    expect(aliasEntry?.kind).toBe("file");
+    expect(chainEntry?.kind).toBe("file");
+    expect(stubInspection.integrity).toBe(plainInspection.integrity);
+
+    // Real OS symlink version when OS allows file symlinks
+    const osLinkDir = join(root, "os-link-skill");
+    await mkdir(join(osLinkDir, "references"), { recursive: true });
+    await mkdir(join(osLinkDir, "nested"), { recursive: true });
+    await writeFile(join(osLinkDir, "SKILL.md"), skillMd);
+    await writeFile(join(osLinkDir, "references", "canonical.md"), canonicalBody);
+    const created = await tryCreateFileSymlink("canonical.md", join(osLinkDir, "references", "alias.md"));
+    if (created) {
+      await symlink("../references/alias.md", join(osLinkDir, "nested", "chain.md"), "file");
+      const osInspection = await inspectSkillDirectory(osLinkDir);
+      expect(osInspection.entries.every((e) => e.kind === "dir" || e.kind === "file")).toBe(true);
+      expect(osInspection.integrity).toBe(plainInspection.integrity);
+    }
   });
 
   test("rejects transient root-escaping symlink like ../<dir-name>/SKILL.md", async () => {
@@ -250,9 +380,19 @@ describe("inspectSkillDirectory and computeSkillDirectoryDigest", () => {
       join(skillDir, "SKILL.md"),
       "---\nname: bounce-skill\ndescription: Bounces outside root.\n---\n# Bounce\n",
     );
-    await symlink(`../${basename(skillDir)}/SKILL.md`, join(skillDir, "bounce.md"));
 
-    await expect(inspectSkillDirectory(skillDir)).rejects.toThrow(/symlink/i);
+    // Test via Git 120000 stub unconditionally
+    const bounceTarget = `../${basename(skillDir)}/SKILL.md`;
+    await writeFile(join(skillDir, "bounce.md"), bounceTarget);
+    await expect(
+      inspectSkillDirectory(skillDir, { gitSymlinkRelPaths: new Set(["bounce.md"]) }),
+    ).rejects.toThrow(/symlink/i);
+
+    // Also test via real OS symlink if supported
+    await rm(join(skillDir, "bounce.md"));
+    if (await tryCreateFileSymlink(bounceTarget, join(skillDir, "bounce.md"))) {
+      await expect(inspectSkillDirectory(skillDir)).rejects.toThrow(/symlink/i);
+    }
   });
 });
 
@@ -422,10 +562,14 @@ describe("importLocalSkill", () => {
     );
     expect((await stat(join(revDir, "empty-notes"))).isDirectory()).toBe(true);
     const regScriptStat = await lstat(join(revDir, "scripts", "check.sh"));
-    expect((regScriptStat.mode & 0o111) !== 0).toBe(true);
+    if (!IS_WINDOWS) {
+      expect((regScriptStat.mode & 0o111) !== 0).toBe(true);
+    }
     // Must not hardlink to source
     const srcScriptStat = await lstat(join(sourceDir, "scripts", "check.sh"));
-    expect(regScriptStat.ino).not.toBe(srcScriptStat.ino);
+    if (regScriptStat.ino !== 0 && srcScriptStat.ino !== 0) {
+      expect(regScriptStat.ino).not.toBe(srcScriptStat.ino);
+    }
 
     // Source directory untouched
     expect(await computeSkillDirectoryDigest(sourceDir)).toBe(sourceDigestBefore);
@@ -539,11 +683,21 @@ describe("importLocalSkill", () => {
     await writeFile(outsideTarget, "DO_NOT_COPY\n");
 
     const badSkill = await createSampleSkill(root, "malicious");
-    await symlink("../outside-secret.txt", join(badSkill, "escape.txt"));
-
-    await expect(importLocalSkill(badSkill, paths)).rejects.toThrow(/symlink/i);
-    expect(await stat(paths.registryDir).then(() => true).catch(() => false)).toBe(false);
-    expect(await stat(paths.skillsLockFile).then(() => true).catch(() => false)).toBe(false);
+    const createdEscape =
+      (await tryCreateFileSymlink("../outside-secret.txt", join(badSkill, "escape.txt"))) ||
+      (await symlink(root, join(badSkill, "escape-dir"), "junction")
+        .then(() => true)
+        .catch((err: NodeJS.ErrnoException) => {
+          if (IS_WINDOWS && (err.code === "EPERM" || err.code === "EACCES")) {
+            return false;
+          }
+          throw err;
+        }));
+    if (createdEscape) {
+      await expect(importLocalSkill(badSkill, paths)).rejects.toThrow(/symlink/i);
+      expect(await stat(paths.registryDir).then(() => true).catch(() => false)).toBe(false);
+      expect(await stat(paths.skillsLockFile).then(() => true).catch(() => false)).toBe(false);
+    }
 
     const goodSkill = await createSampleSkill(root, "clean-skill");
     await expect(

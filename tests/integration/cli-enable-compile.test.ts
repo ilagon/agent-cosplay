@@ -3,53 +3,36 @@ import {
   chmod,
   lstat,
   mkdir,
-  mkdtemp,
   readdir,
   readFile,
-  rm,
   stat,
   writeFile,
 } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { join } from "node:path";
 import { computeSkillDirectoryDigest } from "../../src/skills/digest.ts";
 import { loadSkillsLock, saveSkillsLockAtomic } from "../../src/skills/lockfile.ts";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  makeTempDirWithCleanup,
+  runCliSubprocess,
+} from "../helpers/process.ts";
 
-const CLI_ENTRY = resolve(import.meta.dir, "../../src/cli/index.ts");
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-t07-int-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 async function runCli(
   args: string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ) {
-  const proc = Bun.spawn([process.execPath, CLI_ENTRY, ...args], {
-    cwd: options.cwd,
-    env: options.env,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
+  return runCliSubprocess(args, options);
 }
 
 async function createSkillDir(
@@ -132,11 +115,11 @@ async function createWorkspaceFixture() {
     environmentsDir: join(dataDir, "environments"),
     sessionsDir: join(dataDir, "sessions"),
     tmpDir: join(dataDir, "tmp"),
-    env: {
-      PATH: process.env.PATH ?? "/usr/bin:/bin",
+    env: buildIsolatedEnv({
       HOME: homeDir,
+      USERPROFILE: homeDir,
       XDG_DATA_HOME: xdgDataHome,
-    },
+    }),
   };
 }
 
@@ -287,7 +270,9 @@ describe("cosplay skill enable/disable and environment compiler CLI", () => {
     expect(await computeSkillDirectoryDigest(matAlphaDir)).toBe(alphaEntry.integrity);
     const matStat = await lstat(join(matAlphaDir, "SKILL.md"));
     const regStat = await lstat(join(regAlphaDir, "SKILL.md"));
-    expect(matStat.ino).not.toBe(regStat.ino);
+    if (matStat.ino !== 0 && regStat.ino !== 0) {
+      expect(matStat.ino).not.toBe(regStat.ino);
+    }
     expect(matStat.nlink).toBe(1);
 
     // Session manifests record skill IDs, revisions, digests, and profile snapshot hashes

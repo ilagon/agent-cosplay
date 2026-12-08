@@ -837,7 +837,7 @@ async function copySkillDirectly(sourceDir: string, destDir: string): Promise<vo
 
     if (entry.kind === "dir") {
       await mkdir(destPath, { recursive: true });
-    } else if (entry.kind === "file") {
+    } else {
       await mkdir(dirname(destPath), { recursive: true });
       await copyFile(entry.absPath, destPath);
       await chmod(destPath, entry.executable ? 0o755 : 0o644);
@@ -847,14 +847,6 @@ async function copySkillDirectly(sourceDir: string, destDir: string): Promise<vo
           `Materialized agy skill file "${destPath}" appears hardlinked to "${entry.absPath}"; aborting.`,
         );
       }
-    } else {
-      // Materialize verified internal relative file symlinks as regular files so
-      // agy never encounters any symlink inside .agents/skills/.
-      const targetReal = await realpath(entry.absPath);
-      const targetStat = await stat(targetReal);
-      await mkdir(dirname(destPath), { recursive: true });
-      await copyFile(targetReal, destPath);
-      await chmod(destPath, (targetStat.mode & 0o111) !== 0 ? 0o755 : 0o644);
     }
   }
 }

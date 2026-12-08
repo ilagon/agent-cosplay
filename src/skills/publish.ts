@@ -1,5 +1,11 @@
-import { chmod, copyFile, mkdir, mkdtemp, rename, rm, stat, symlink } from "node:fs/promises";
+import { chmod, copyFile, mkdir, mkdtemp, rm, stat } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
+import {
+  ensureDirectoryForPublish,
+  publishDirectoryAtomically,
+  type PublishDirectoryAtomicallyOptions,
+} from "../config/atomic.ts";
+import { isWindowsPlatform } from "../config/platform.ts";
 import { computeSkillDirectoryDigest } from "./digest.ts";
 import {
   getSkillVisibleName,
@@ -82,14 +88,13 @@ export async function stageEntriesToDirectory(
 
     if (entry.kind === "dir") {
       await mkdir(destPath, { recursive: true });
-    } else if (entry.kind === "file") {
-      await mkdir(dirname(destPath), { recursive: true });
-      await copyFile(entry.absPath, destPath);
-      const safeMode = entry.executable ? 0o755 : 0o644;
-      await chmod(destPath, safeMode);
     } else {
       await mkdir(dirname(destPath), { recursive: true });
-      await symlink(entry.linkTarget, destPath);
+      await copyFile(entry.absPath, destPath);
+      if (!isWindowsPlatform()) {
+        const safeMode = entry.executable ? 0o755 : 0o644;
+        await chmod(destPath, safeMode);
+      }
     }
   }
 }
@@ -100,6 +105,7 @@ export async function publishImmutableRevision(
   revisionDir: string,
   tmpDir: string,
   stagePrefix = "skill-import-",
+  publishOptions?: PublishDirectoryAtomicallyOptions,
 ): Promise<void> {
   // Check if revision already exists — never mutate an existing immutable revision in place.
   const existingStat = await stat(revisionDir).catch((err: NodeJS.ErrnoException) => {
@@ -126,7 +132,7 @@ export async function publishImmutableRevision(
     return;
   }
 
-  await mkdir(tmpDir, { recursive: true });
+  await ensureDirectoryForPublish(tmpDir, publishOptions);
   const stageDir = await mkdtemp(join(tmpDir, stagePrefix));
 
   try {
@@ -138,21 +144,20 @@ export async function publishImmutableRevision(
       );
     }
 
-    await mkdir(dirname(revisionDir), { recursive: true });
-    try {
-      await rename(stageDir, revisionDir);
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (code === "EEXIST" || code === "ENOTEMPTY" || code === "EISDIR") {
-        // Another concurrent publish created the same revision; verify integrity and clean up staging.
+    await publishDirectoryAtomically(
+      stageDir,
+      revisionDir,
+      async () => {
         const existingDigest = await computeSkillDirectoryDigest(revisionDir);
-        if (existingDigest === expectedIntegrity) {
-          await rm(stageDir, { recursive: true, force: true }).catch(() => {});
-          return;
+        if (existingDigest !== expectedIntegrity) {
+          throw new SkillValidationError(
+            `Existing immutable registry revision at ${revisionDir} failed integrity verification (expected ${expectedIntegrity}, got ${existingDigest}); refusing to mutate in place`,
+            revisionDir,
+          );
         }
-      }
-      throw err;
-    }
+      },
+      publishOptions,
+    );
   } catch (err) {
     await rm(stageDir, { recursive: true, force: true }).catch(() => {});
     throw err;
