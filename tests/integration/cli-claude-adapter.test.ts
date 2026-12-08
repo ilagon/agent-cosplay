@@ -1,88 +1,76 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { mkdir, readdir, readFile, realpath, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import { pathsEqual } from "../../src/config/platform.ts";
+import { formatPlatformDisplayName } from "../../src/harnesses/adapter.ts";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  createExecutableShim,
+  makeTempDirWithCleanup,
+  runCliSubprocess,
+  runSubprocess,
+} from "../helpers/process.ts";
 
-const CLI_ENTRY = resolve(import.meta.dir, "../../src/cli/index.ts");
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-claude-int-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 async function runCmd(
   cmd: string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ) {
-  const proc = Bun.spawn(cmd, {
-    cwd: options.cwd,
-    env: options.env,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
+  return runSubprocess(cmd[0]!, cmd.slice(1), options);
 }
 
 async function runCli(
   args: string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ) {
-  return runCmd([process.execPath, CLI_ENTRY, ...args], options);
+  return runCliSubprocess(args, options);
 }
 
 async function createFakeClaudeShim(
   binDir: string,
   options: { versionOutput?: string } = {},
 ): Promise<string> {
-  await mkdir(binDir, { recursive: true });
-  const shimPath = join(binDir, "claude");
   const versionOutput = options.versionOutput ?? "2.1.337 (Claude Code)";
-  const script = [
-    `#!${process.execPath}`,
-    'import { writeFileSync } from "node:fs";',
-    "const args = process.argv.slice(2);",
-    'if (args.length === 1 && args[0] === "--version") {',
-    `  process.stdout.write(${JSON.stringify(`${versionOutput}\n`)});`,
-    "  process.exit(0);",
-    "}",
-    "const recordPath = process.env.TEST_CLAUDE_RECORD;",
-    "if (recordPath) {",
-    "  writeFileSync(",
-    "    recordPath,",
-    "    JSON.stringify({",
-    "      args,",
-    "      cwd: process.cwd(),",
-    "      home: process.env.HOME ?? null,",
-    "      claudeConfigDir: process.env.CLAUDE_CONFIG_DIR ?? null,",
-    "      claudeCodePluginDirs: process.env.CLAUDE_CODE_PLUGIN_DIRS ?? null,",
-    "      orcaHookPluginDir: process.env.ORCA_CLAUDE_HOOK_PLUGIN_DIR ?? null,",
-    "    }, null, 2),",
-    '    "utf8",',
-    "  );",
-    "}",
-    "process.exit(0);",
-    "",
-  ].join("\n");
-  await writeFile(shimPath, script, "utf8");
-  await chmod(shimPath, 0o755);
-  return shimPath;
+  const shim = await createExecutableShim({
+    dir: binDir,
+    name: "claude",
+    scriptContent: [
+      'import { writeFileSync } from "node:fs";',
+      "const args = process.argv.slice(2);",
+      'if (args.length === 1 && args[0] === "--version") {',
+      `  process.stdout.write(${JSON.stringify(`${versionOutput}\n`)});`,
+      "  process.exit(0);",
+      "}",
+      "const recordPath = process.env.TEST_CLAUDE_RECORD;",
+      "if (recordPath) {",
+      "  writeFileSync(",
+      "    recordPath,",
+      "    JSON.stringify({",
+      "      args,",
+      "      cwd: process.cwd(),",
+      "      home: process.env.USERPROFILE ?? process.env.HOME ?? null,",
+      "      claudeConfigDir: process.env.CLAUDE_CONFIG_DIR ?? null,",
+      "      claudeCodePluginDirs: process.env.CLAUDE_CODE_PLUGIN_DIRS ?? null,",
+      "      orcaHookPluginDir: process.env.ORCA_CLAUDE_HOOK_PLUGIN_DIR ?? null,",
+      "    }, null, 2),",
+      '    "utf8",',
+      "  );",
+      "}",
+      "process.exit(0);",
+      "",
+    ].join("\n"),
+  });
+  return shim.executablePath;
 }
 
 async function createSkillSource(dir: string, name: string): Promise<string> {
@@ -109,15 +97,14 @@ async function setupWorkspace() {
   await writeFile(join(projectDir, "README.md"), "# Demo\n", "utf8");
   await writeFile(join(projectDir, "CLAUDE.md"), "# Project Native\n", "utf8");
 
-  const basePath = process.env.PATH ?? "/usr/bin:/bin";
-  const gitEnv = {
-    PATH: basePath,
+  const gitEnv = buildIsolatedEnv({
     HOME: homeDir,
+    USERPROFILE: homeDir,
     GIT_AUTHOR_NAME: "Test",
     GIT_AUTHOR_EMAIL: "test@example.com",
     GIT_COMMITTER_NAME: "Test",
     GIT_COMMITTER_EMAIL: "test@example.com",
-  };
+  });
   expect((await runCmd(["git", "init", "-q"], { cwd: projectDir, env: gitEnv })).exitCode).toBe(0);
   expect((await runCmd(["git", "add", "."], { cwd: projectDir, env: gitEnv })).exitCode).toBe(0);
   expect(
@@ -126,11 +113,14 @@ async function setupWorkspace() {
   ).toBe(0);
 
   const shimPath = await createFakeClaudeShim(binDir);
-  const env = {
-    HOME: homeDir,
-    XDG_DATA_HOME: xdgDataHome,
-    PATH: `${binDir}:${basePath}`,
-  };
+  const env = buildIsolatedEnv(
+    {
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+      XDG_DATA_HOME: xdgDataHome,
+    },
+    { prependPath: [binDir] },
+  );
 
   expect((await runCli(["init"], { env })).exitCode).toBe(0);
   expect(
@@ -160,10 +150,11 @@ describe("cosplay harness list CLI", () => {
       versionOutput: "2.1.337 (Claude Code)",
     });
 
-    const env = {
+    const env = buildIsolatedEnv({
       HOME: root,
+      USERPROFILE: root,
       PATH: binDir,
-    };
+    });
 
     const helpResult = await runCli(["harness", "--help"], { env });
     expect(helpResult.exitCode).toBe(0);
@@ -179,6 +170,8 @@ describe("cosplay harness list CLI", () => {
       version: string | null;
       executable: string | null;
       strictIsolation: boolean;
+      platformVerification: { platform: string; status: string; warning?: string } | null;
+      warning: string | null;
       notes: string | null;
     }>;
 
@@ -186,16 +179,22 @@ describe("cosplay harness list CLI", () => {
     expect(parsed.map((h) => h.id)).not.toContain("fake");
 
     const claude = parsed.find((h) => h.id === "claude");
-    expect(claude).toEqual({
-      id: "claude",
-      displayName: "Claude Code",
-      adapterVersion: "0.1.0",
-      installed: true,
-      version: "2.1.337",
-      executable: shimPath,
-      strictIsolation: true,
-      notes: expect.any(String),
-    });
+    expect(claude).toBeDefined();
+    expect(claude?.displayName).toBe("Claude Code");
+    expect(claude?.adapterVersion).toBe("0.1.0");
+    expect(claude?.installed).toBe(true);
+    expect(claude?.version).toBe("2.1.337");
+    expect(pathsEqual(claude!.executable!, shimPath)).toBe(true);
+    expect(claude?.strictIsolation).toBe(true);
+    expect(claude?.notes).toEqual(expect.any(String));
+
+    const expectedVerified = process.platform === "darwin";
+    expect(claude?.platformVerification?.status).toBe(expectedVerified ? "verified" : "unverified");
+    if (expectedVerified) {
+      expect(claude?.warning).toBeNull();
+    } else {
+      expect(claude?.warning).toContain(`unverified on ${formatPlatformDisplayName()}`);
+    }
 
     const textResult = await runCli(["harness", "list"], { env });
     expect(textResult.exitCode).toBe(0);
@@ -204,6 +203,9 @@ describe("cosplay harness list CLI", () => {
     expect(textResult.stdout).toContain("installed");
     expect(textResult.stdout).toContain("2.1.337");
     expect(textResult.stdout).not.toContain("fake");
+    if (!expectedVerified) {
+      expect(textResult.stdout).toContain(`unverified on ${formatPlatformDisplayName()}`);
+    }
   });
 
   test("reports claude as missing when not found on PATH", async () => {
@@ -211,10 +213,11 @@ describe("cosplay harness list CLI", () => {
     const emptyBin = join(root, "empty-bin");
     await mkdir(emptyBin, { recursive: true });
 
-    const env = {
+    const env = buildIsolatedEnv({
       HOME: root,
+      USERPROFILE: root,
       PATH: emptyBin,
-    };
+    });
 
     const jsonResult = await runCli(["harness", "list", "--json"], { env });
     expect(jsonResult.exitCode).toBe(0);

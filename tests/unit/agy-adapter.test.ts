@@ -1,8 +1,8 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, lstat, mkdir, mkdtemp, readFile, rm, stat, symlink, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
+import { chmod, lstat, mkdir, readdir, readFile, stat, symlink, writeFile } from "node:fs/promises";
 import { join } from "node:path";
 import type { LoadedProfile } from "../../src/config/load.ts";
+import { pathsEqual } from "../../src/config/platform.ts";
 import type {
   DryRunValidationContext,
   HarnessInstallation,
@@ -15,30 +15,46 @@ import {
   listHarnessAdapters,
 } from "../../src/harnesses/registry.ts";
 import type { CompiledEnvironment } from "../../src/runtime/compiler.ts";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  createDirectoryLink,
+  createExecutableShim,
+  makeTempDirWithCleanup,
+} from "../helpers/process.ts";
 
+const IS_WINDOWS = process.platform === "win32";
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-agy-unit-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
-async function makeFakeAgyBinary(dir: string, scriptBody: string, name = "agy"): Promise<string> {
-  await mkdir(dir, { recursive: true });
-  const binPath = join(dir, name);
-  await writeFile(binPath, `#!/bin/sh\n${scriptBody}\n`, "utf8");
-  await chmod(binPath, 0o755);
-  return binPath;
+async function makeFakeAgyBinary(
+  dir: string,
+  options: { name?: string; versionOutput?: string; exitCode?: number } = {},
+): Promise<string> {
+  const versionOutput = options.versionOutput ?? "1.5.25";
+  const exitCode = options.exitCode ?? 0;
+  const scriptContent = [
+    "const args = process.argv.slice(2);",
+    'if (args[0] === "--version") {',
+    `  process.stdout.write(${JSON.stringify(`${versionOutput}\n`)});`,
+    `  process.exit(${exitCode});`,
+    "}",
+    "process.exit(1);",
+    "",
+  ].join("\n");
+  const shim = await createExecutableShim({
+    dir,
+    name: options.name ?? "agy",
+    scriptContent,
+  });
+  return shim.executablePath;
 }
 
 describe("harness registry", () => {
@@ -66,18 +82,19 @@ describe("harness registry", () => {
 describe("AntigravityAdapter detection and capabilities", () => {
   test("detects binary via COSPLAY_AGY_BIN override and parses --version", async () => {
     const root = await makeTempDir();
-    const binPath = await makeFakeAgyBinary(
-      root,
-      'if [ "$1" = "--version" ]; then echo "1.5.25"; exit 0; fi\nexit 1',
-      "custom-agy",
-    );
+    const binPath = await makeFakeAgyBinary(root, {
+      name: "custom-agy",
+      versionOutput: "1.5.25",
+    });
 
     const adapter = new AntigravityAdapter();
-    const installation = await adapter.detect({
+    const env = buildIsolatedEnv({
       HOME: root,
+      USERPROFILE: root,
       PATH: "",
       COSPLAY_AGY_BIN: binPath,
     });
+    const installation = await adapter.detect(env);
 
     expect(installation).toEqual({
       id: "agy",
@@ -85,49 +102,78 @@ describe("AntigravityAdapter detection and capabilities", () => {
       version: "1.5.25",
     });
 
-    const caps = await adapter.capabilities(installation!, { HOME: root });
+    const caps = await adapter.capabilities(installation!, env);
     expect(caps.strictIsolation).toBe(true);
     expect(caps.notes).toBeTruthy();
+
+    if (IS_WINDOWS) {
+      const withoutExt = binPath.replace(/\.cmd$/i, "");
+      const resolvedNoExt = await adapter.detect(
+        buildIsolatedEnv({
+          HOME: root,
+          USERPROFILE: root,
+          PATH: "",
+          COSPLAY_AGY_BIN: withoutExt,
+        }),
+      );
+      expect(resolvedNoExt).not.toBeNull();
+      expect(resolvedNoExt?.id).toBe("agy");
+      expect(resolvedNoExt?.version).toBe("1.5.25");
+      expect(pathsEqual(resolvedNoExt!.executable, binPath)).toBe(true);
+    }
   });
 
   test("detects binary on PATH and returns null when missing or broken", async () => {
     const root = await makeTempDir();
     const binDir = join(root, "bin");
-    const binPath = await makeFakeAgyBinary(
-      binDir,
-      'if [ "$1" = "--version" ]; then echo "agy 1.6.0-beta.1"; exit 0; fi\nexit 1',
-    );
+    const binPath = await makeFakeAgyBinary(binDir, {
+      versionOutput: "agy 1.6.0-beta.1",
+    });
 
     const adapter = new AntigravityAdapter();
-    const found = await adapter.detect({
-      HOME: root,
-      PATH: binDir,
-    });
-    expect(found).toEqual({
-      id: "agy",
-      executable: binPath,
-      version: "1.6.0-beta.1",
-    });
+    const found = await adapter.detect(
+      buildIsolatedEnv({
+        HOME: root,
+        USERPROFILE: root,
+        PATH: binDir,
+      }),
+    );
+    expect(found).not.toBeNull();
+    expect(found?.id).toBe("agy");
+    expect(found?.version).toBe("1.6.0-beta.1");
+    expect(pathsEqual(found!.executable, binPath)).toBe(true);
 
-    const missing = await adapter.detect({
-      HOME: root,
-      PATH: join(root, "empty-bin"),
-    });
+    const missing = await adapter.detect(
+      buildIsolatedEnv({
+        HOME: root,
+        USERPROFILE: root,
+        PATH: join(root, "empty-bin"),
+      }),
+    );
     expect(missing).toBeNull();
 
-    const missingOverride = await adapter.detect({
-      HOME: root,
-      PATH: binDir,
-      COSPLAY_AGY_BIN: join(root, "does-not-exist"),
-    });
+    const missingOverride = await adapter.detect(
+      buildIsolatedEnv({
+        HOME: root,
+        USERPROFILE: root,
+        PATH: binDir,
+        COSPLAY_AGY_BIN: join(root, "does-not-exist"),
+      }),
+    );
     expect(missingOverride).toBeNull();
 
-    const brokenBin = await makeFakeAgyBinary(root, "exit 1", "broken-agy");
-    const broken = await adapter.detect({
-      HOME: root,
-      PATH: "",
-      COSPLAY_AGY_BIN: brokenBin,
+    const brokenBin = await makeFakeAgyBinary(root, {
+      name: "broken-agy",
+      exitCode: 1,
     });
+    const broken = await adapter.detect(
+      buildIsolatedEnv({
+        HOME: root,
+        USERPROFILE: root,
+        PATH: "",
+        COSPLAY_AGY_BIN: brokenBin,
+      }),
+    );
     expect(broken).toBeNull();
   });
 });
@@ -232,9 +278,9 @@ describe("AntigravityAdapter ambient scanning and fail-closed validation", () =>
 
     // Real skill in ~/.gemini/skills
     await writeSkillDir(join(root, ".gemini", "skills"), "leaky-gemini-skill");
-    // Symlinked skill in ~/.gemini/skills
+    // Linked skill in ~/.gemini/skills
     const externalSkill = await writeSkillDir(join(root, "external"), "linked-skill");
-    await symlink(externalSkill, join(root, ".gemini", "skills", "symlinked-gemini-skill"));
+    await createDirectoryLink(externalSkill, join(root, ".gemini", "skills", "symlinked-gemini-skill"));
     // Non-skill folder without SKILL.md should be ignored
     await mkdir(join(root, ".gemini", "skills", "not-a-skill"), { recursive: true });
     // Real skill in ~/.gemini/antigravity-cli/skills
@@ -438,59 +484,141 @@ describe("AntigravityAdapter ambient scanning and fail-closed validation", () =>
     expect(diags.some((d) => d.severity === "error" && d.code === "AGY_NOT_INSTALLED")).toBe(true);
   });
 
-  test("fails closed when blocking or suppressible ambient directories are unreadable (EACCES)", async () => {
+  test("fails closed when blocking or suppressible ambient directories or global rules are unreadable (EACCES/EPERM)", async () => {
     const root = await makeTempDir();
     const projectDir = join(root, "project");
     await mkdir(projectDir, { recursive: true });
 
-    const lockedPaths: string[] = [];
-    const lockDir = async (dirPath: string) => {
-      await mkdir(dirPath, { recursive: true });
-      await chmod(dirPath, 0o000);
-      lockedPaths.push(dirPath);
+    const geminiSkillChild = join(root, ".gemini", "skills", "unreadable-skill");
+    const globalRuleFile = join(root, ".gemini", "AGENTS.md");
+    const agentsSkillsDir = join(root, ".agents", "skills");
+    const configSkillsDir = join(root, ".gemini", "config", "skills");
+    const pluginsDir = join(root, ".gemini", "config", "plugins");
+    const rulesDir = join(root, ".gemini", "config", "rules");
+
+    await writeSkillDir(join(root, ".gemini", "skills"), "unreadable-skill");
+    await writeFile(globalRuleFile, "", "utf8");
+    await mkdir(agentsSkillsDir, { recursive: true });
+    await mkdir(configSkillsDir, { recursive: true });
+    await mkdir(pluginsDir, { recursive: true });
+    await mkdir(rulesDir, { recursive: true });
+
+    // 1. Portable check (runs on Windows, Linux, and macOS) using injected unreadable fs errors
+    const makePermError = (code: "EACCES" | "EPERM", target: string): NodeJS.ErrnoException => {
+      const err = new Error(`${code}: permission denied, open '${target}'`) as NodeJS.ErrnoException;
+      err.code = code;
+      return err;
     };
 
-    try {
-      // Unreadable child inside ~/.gemini/skills (stat(SKILL.md) fails with EACCES)
-      const geminiSkillChild = join(root, ".gemini", "skills", "unreadable-skill");
-      await writeSkillDir(join(root, ".gemini", "skills"), "unreadable-skill");
-      await chmod(geminiSkillChild, 0o000);
-      lockedPaths.push(geminiSkillChild);
+    const unreadableDirs = new Set([agentsSkillsDir, configSkillsDir, pluginsDir, rulesDir]);
+    const portableAdapter = new AntigravityAdapter({
+      ambientFs: {
+        readdir: async (targetPath: string) => {
+          for (const locked of unreadableDirs) {
+            if (pathsEqual(targetPath, locked)) {
+              throw makePermError(IS_WINDOWS ? "EPERM" : "EACCES", targetPath);
+            }
+          }
+          return readdir(targetPath);
+        },
+        stat: async (targetPath: string) => {
+          if (pathsEqual(targetPath, join(geminiSkillChild, "SKILL.md"))) {
+            throw makePermError(IS_WINDOWS ? "EPERM" : "EACCES", targetPath);
+          }
+          return stat(targetPath);
+        },
+        readFile: async (targetPath: string, encoding: BufferEncoding) => {
+          if (pathsEqual(targetPath, globalRuleFile)) {
+            throw makePermError(IS_WINDOWS ? "EPERM" : "EACCES", targetPath);
+          }
+          return readFile(targetPath, encoding);
+        },
+      },
+    });
 
-      // Unreadable suppressible directories (cannot enumerate -> cannot suppress -> must fail closed)
-      const agentsSkillsDir = join(root, ".agents", "skills");
-      const configSkillsDir = join(root, ".gemini", "config", "skills");
-      const pluginsDir = join(root, ".gemini", "config", "plugins");
-      const rulesDir = join(root, ".gemini", "config", "rules");
-      await lockDir(agentsSkillsDir);
-      await lockDir(configSkillsDir);
-      await lockDir(pluginsDir);
-      await lockDir(rulesDir);
+    const env = { HOME: root, USERPROFILE: root };
+    const portableAmbient = await portableAdapter.inspectAmbient(env, projectDir);
+    const portableBlockingPaths = portableAmbient
+      .filter((s) => s.status === "blocking")
+      .map((s) => s.path);
 
-      const adapter = new AntigravityAdapter();
-      const env = { HOME: root };
-      const ambient = await adapter.inspectAmbient(env, projectDir);
-      const blockingPaths = ambient.filter((s) => s.status === "blocking").map((s) => s.path);
+    expect(portableBlockingPaths).toContain(join(root, ".gemini", "skills"));
+    expect(portableBlockingPaths).toContain(globalRuleFile);
+    expect(portableBlockingPaths).toContain(agentsSkillsDir);
+    expect(portableBlockingPaths).toContain(configSkillsDir);
+    expect(portableBlockingPaths).toContain(pluginsDir);
+    expect(portableBlockingPaths).toContain(rulesDir);
 
-      expect(blockingPaths).toContain(join(root, ".gemini", "skills"));
-      expect(blockingPaths).toContain(agentsSkillsDir);
-      expect(blockingPaths).toContain(configSkillsDir);
-      expect(blockingPaths).toContain(pluginsDir);
-      expect(blockingPaths).toContain(rulesDir);
+    const ctx = makeLaunchContext({ homeDir: root, projectRealPath: projectDir });
+    const portableErrors = (await portableAdapter.validate(ctx)).filter(
+      (d) => d.severity === "error",
+    );
+    expect(portableErrors.length).toBeGreaterThanOrEqual(6);
+    expect(portableErrors.some((e) => e.message.includes(join(root, ".gemini", "skills")))).toBe(true);
+    expect(portableErrors.some((e) => e.message.includes(globalRuleFile))).toBe(true);
+    expect(portableErrors.some((e) => e.message.includes(agentsSkillsDir))).toBe(true);
+    expect(portableErrors.some((e) => e.message.includes(configSkillsDir))).toBe(true);
+    expect(portableErrors.some((e) => e.message.includes(pluginsDir))).toBe(true);
+    expect(portableErrors.some((e) => e.message.includes(rulesDir))).toBe(true);
 
-      const ctx = makeLaunchContext({ homeDir: root, projectRealPath: projectDir });
-      const errors = (await adapter.validate(ctx)).filter((d) => d.severity === "error");
-      expect(errors.length).toBeGreaterThanOrEqual(5);
-      expect(errors.some((e) => e.message.includes(join(root, ".gemini", "skills")))).toBe(true);
-      expect(errors.some((e) => e.message.includes(agentsSkillsDir))).toBe(true);
-      expect(errors.some((e) => e.message.includes(configSkillsDir))).toBe(true);
-      expect(errors.some((e) => e.message.includes(pluginsDir))).toBe(true);
-      expect(errors.some((e) => e.message.includes(rulesDir))).toBe(true);
-    } finally {
-      for (const dirPath of lockedPaths) {
-        await chmod(dirPath, 0o755).catch(() => {});
+    // 2. Real OS chmod 0o000 verification on POSIX (skipped on Windows and when running as root)
+    if (!IS_WINDOWS && (typeof process.getuid !== "function" || process.getuid() !== 0)) {
+      const lockedPaths = [
+        geminiSkillChild,
+        agentsSkillsDir,
+        configSkillsDir,
+        pluginsDir,
+        rulesDir,
+      ];
+      try {
+        for (const dirPath of lockedPaths) {
+          await chmod(dirPath, 0o000);
+        }
+        const realAdapter = new AntigravityAdapter();
+        const realAmbient = await realAdapter.inspectAmbient(env, projectDir);
+        const realBlockingPaths = realAmbient
+          .filter((s) => s.status === "blocking")
+          .map((s) => s.path);
+        expect(realBlockingPaths).toContain(join(root, ".gemini", "skills"));
+        expect(realBlockingPaths).toContain(agentsSkillsDir);
+        expect(realBlockingPaths).toContain(configSkillsDir);
+        expect(realBlockingPaths).toContain(pluginsDir);
+        expect(realBlockingPaths).toContain(rulesDir);
+      } finally {
+        for (const dirPath of lockedPaths) {
+          await chmod(dirPath, 0o755).catch(() => {});
+        }
       }
     }
+  });
+
+  test("excludes ~/.agents/skills from project roots case-insensitively on Windows and resolves USERPROFILE over HOME", async () => {
+    const root = await makeTempDir();
+    const userHome = join(root, "UserHome");
+    const otherHome = join(root, "OtherHome");
+    await mkdir(join(userHome, ".git"), { recursive: true });
+    const subProject = join(userHome, "repo-sub");
+    await mkdir(subProject, { recursive: true });
+    await mkdir(otherHome, { recursive: true });
+
+    await writeSkillDir(join(userHome, ".agents", "skills"), "global-unmanaged");
+    await writeSkillDir(join(subProject, ".agents", "skills"), "local-project-skill");
+
+    const env = IS_WINDOWS ? { USERPROFILE: userHome, HOME: otherHome } : { HOME: userHome };
+    // Flip drive/path casing on Windows to verify case-insensitive exclusion of ~/.agents/skills
+    const projectPath = IS_WINDOWS ? subProject.toLowerCase() : subProject;
+
+    const adapter = new AntigravityAdapter();
+    const ambient = await adapter.inspectAmbient(env, projectPath);
+    const projectSources = ambient.filter((s) => s.category === "project-skills");
+    expect(projectSources.flatMap((s) => s.entries ?? [])).toEqual(["local-project-skill"]);
+    expect(projectSources.flatMap((s) => s.entries ?? [])).not.toContain("global-unmanaged");
+
+    const suppressed = ambient.find(
+      (s) => s.category === "unmanaged-skills" && pathsEqual(s.path, join(userHome, ".agents", "skills")),
+    );
+    expect(suppressed?.status).toBe("suppressed");
+    expect(suppressed?.entries).toEqual(["global-unmanaged"]);
   });
 });
 
@@ -660,7 +788,9 @@ describe("AntigravityAdapter prepare, exclusion formula, and immutable retention
     const tddSkillPath = await writeSkillDir(compiledSkillsRoot, "tdd", "tdd");
     await mkdir(join(tddSkillPath, "references"), { recursive: true });
     await writeFile(join(tddSkillPath, "references", "guide.md"), "Guide content\n", "utf8");
-    await symlink("references/guide.md", join(tddSkillPath, "guide-link.md"));
+    if (!IS_WINDOWS) {
+      await symlink("references/guide.md", join(tddSkillPath, "guide-link.md"));
+    }
 
     const customSkillPath = await writeSkillDir(
       compiledSkillsRoot,
@@ -675,10 +805,13 @@ describe("AntigravityAdapter prepare, exclusion formula, and immutable retention
     await writeSkillDir(join(root, ".agents", "skills"), "legacy-dir", "profile-fm-alias");
     // 3. Unrelated unmanaged skill with distinct dir & frontmatter name -> BOTH excluded
     await writeSkillDir(join(root, ".agents", "skills"), "caveman-dir", "caveman-fm");
-    // 4. Symlinked unmanaged skill in ~/.gemini/config/skills -> excluded
+    // 4. Linked unmanaged skill in ~/.gemini/config/skills -> excluded
     const externalUnmanaged = await writeSkillDir(join(root, "external-skills"), "ext-skill", "ext-skill");
     await mkdir(join(root, ".gemini", "config", "skills"), { recursive: true });
-    await symlink(externalUnmanaged, join(root, ".gemini", "config", "skills", "config-linked-skill"));
+    await createDirectoryLink(
+      externalUnmanaged,
+      join(root, ".gemini", "config", "skills", "config-linked-skill"),
+    );
     // 5. Same-name shadowed by project skill in cwd and ancestor -> must NOT be excluded
     await writeSkillDir(join(root, ".agents", "skills"), "proj-local-skill", "proj-local-skill");
     await writeSkillDir(join(root, ".gemini", "config", "skills"), "proj-ancestor-skill", "proj-ancestor-fm");
@@ -757,10 +890,12 @@ describe("AntigravityAdapter prepare, exclusion formula, and immutable retention
     expect(dstStat.ino).not.toBe(srcStat.ino);
     expect(dstStat.nlink).toBe(1);
 
-    // Internal symlink materialized cleanly as a file inside agy-env
-    const copiedLink = join(expectedAgyEnvDir, ".agents", "skills", "tdd", "guide-link.md");
-    expect((await lstat(copiedLink)).isSymbolicLink()).toBe(false);
-    expect(await readFile(copiedLink, "utf8")).toBe("Guide content\n");
+    // Internal symlink materialized cleanly as a file inside agy-env (on POSIX where file symlinks are unprivileged)
+    if (!IS_WINDOWS) {
+      const copiedLink = join(expectedAgyEnvDir, ".agents", "skills", "tdd", "guide-link.md");
+      expect((await lstat(copiedLink)).isSymbolicLink()).toBe(false);
+      expect(await readFile(copiedLink, "utf8")).toBe("Guide content\n");
+    }
 
     // Verify exact skills.json exclude formula
     const skillsJson = JSON.parse(

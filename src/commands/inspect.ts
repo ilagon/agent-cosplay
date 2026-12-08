@@ -1,5 +1,6 @@
 import type { Command } from "commander";
 import { redactText } from "../diagnostics/redaction.ts";
+import { formatPlatformDisplayName } from "../harnesses/adapter.ts";
 import { inspectSession, type InspectSessionResult } from "../runtime/inspect.ts";
 
 function shortHash(value: string): string {
@@ -36,10 +37,14 @@ export function formatInspectHuman(result: InspectSessionResult): string {
   } else {
     lines.push("  installed: not found");
   }
+  const unverifiedSuffix =
+    result.harness.platformVerification?.status === "unverified"
+      ? ` (unverified on ${formatPlatformDisplayName(result.harness.platformVerification.platform)})`
+      : "";
   const isoNotes = result.harness.capabilities?.notes
     ? ` — ${result.harness.capabilities.notes}`
     : "";
-  lines.push(`  isolation: ${result.harness.isolationStatus}${isoNotes}`);
+  lines.push(`  isolation: ${result.harness.isolationStatus}${unverifiedSuffix}${isoNotes}`);
 
   lines.push("Instructions (in order):");
   if (result.instructions.length === 0) {

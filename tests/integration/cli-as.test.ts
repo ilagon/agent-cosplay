@@ -1,89 +1,73 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, mkdir, mkdtemp, readdir, readFile, realpath, rm, stat, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, resolve } from "node:path";
+import { mkdir, readdir, readFile, realpath, stat, writeFile } from "node:fs/promises";
+import { join } from "node:path";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  createExecutableShim,
+  makeTempDirWithCleanup,
+  runCliSubprocess,
+} from "../helpers/process.ts";
 
-const CLI_ENTRY = resolve(import.meta.dir, "../../src/cli/index.ts");
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-as-int-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 async function runCli(
   args: string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ) {
-  const proc = Bun.spawn([process.execPath, CLI_ENTRY, ...args], {
-    cwd: options.cwd,
-    env: options.env,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
+  return runCliSubprocess(args, options);
 }
 
 async function createClaudeShim(binDir: string): Promise<string> {
-  await mkdir(binDir, { recursive: true });
-  const shimPath = join(binDir, "claude");
-  const script = [
-    `#!${process.execPath}`,
-    'import { writeFileSync } from "node:fs";',
-    "const args = process.argv.slice(2);",
-    'if (args.length === 1 && args[0] === "--version") {',
-    '  process.stdout.write("2.1.337 (Claude Code)\\n");',
-    "  process.exit(0);",
-    "}",
-    "const recordPath = process.env.TEST_CLAUDE_RECORD;",
-    "if (recordPath) {",
-    "  writeFileSync(recordPath, JSON.stringify({ args, cwd: process.cwd() }, null, 2));",
-    "}",
-    "process.exit(0);",
-    "",
-  ].join("\n");
-  await writeFile(shimPath, script, "utf8");
-  await chmod(shimPath, 0o755);
-  return shimPath;
+  const shim = await createExecutableShim({
+    dir: binDir,
+    name: "claude",
+    scriptContent: [
+      'import { writeFileSync } from "node:fs";',
+      "const args = process.argv.slice(2);",
+      'if (args.length === 1 && args[0] === "--version") {',
+      '  process.stdout.write("2.1.337 (Claude Code)\\n");',
+      "  process.exit(0);",
+      "}",
+      "const recordPath = process.env.TEST_CLAUDE_RECORD;",
+      "if (recordPath) {",
+      "  writeFileSync(recordPath, JSON.stringify({ args, cwd: process.cwd() }, null, 2));",
+      "}",
+      "process.exit(0);",
+      "",
+    ].join("\n"),
+  });
+  return shim.executablePath;
 }
 
 async function createAgyShim(binDir: string): Promise<string> {
-  await mkdir(binDir, { recursive: true });
-  const shimPath = join(binDir, "agy");
-  const script = [
-    `#!${process.execPath}`,
-    'import { writeFileSync } from "node:fs";',
-    "const args = process.argv.slice(2);",
-    'if (args.length === 1 && args[0] === "--version") {',
-    '  process.stdout.write("agy 1.5.25\\n");',
-    "  process.exit(0);",
-    "}",
-    "const recordPath = process.env.TEST_AGY_RECORD;",
-    "if (recordPath) {",
-    "  writeFileSync(recordPath, JSON.stringify({ args, cwd: process.cwd() }, null, 2));",
-    "}",
-    "process.exit(0);",
-    "",
-  ].join("\n");
-  await writeFile(shimPath, script, "utf8");
-  await chmod(shimPath, 0o755);
-  return shimPath;
+  const shim = await createExecutableShim({
+    dir: binDir,
+    name: "agy",
+    scriptContent: [
+      'import { writeFileSync } from "node:fs";',
+      "const args = process.argv.slice(2);",
+      'if (args.length === 1 && args[0] === "--version") {',
+      '  process.stdout.write("agy 1.5.25\\n");',
+      "  process.exit(0);",
+      "}",
+      "const recordPath = process.env.TEST_AGY_RECORD;",
+      "if (recordPath) {",
+      "  writeFileSync(recordPath, JSON.stringify({ args, cwd: process.cwd() }, null, 2));",
+      "}",
+      "process.exit(0);",
+      "",
+    ].join("\n"),
+  });
+  return shim.executablePath;
 }
 
 async function setupWorkspace() {
@@ -108,13 +92,16 @@ async function setupWorkspace() {
   const claudeBin = await createClaudeShim(binDir);
   const agyBin = await createAgyShim(binDir);
 
-  const env: Record<string, string> = {
-    PATH: `${binDir}:${process.env.PATH ?? "/usr/bin:/bin"}`,
-    HOME: homeDir,
-    XDG_DATA_HOME: xdgDataHome,
-    COSPLAY_CLAUDE_BIN: claudeBin,
-    COSPLAY_AGY_BIN: agyBin,
-  };
+  const env = buildIsolatedEnv(
+    {
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+      XDG_DATA_HOME: xdgDataHome,
+      COSPLAY_CLAUDE_BIN: claudeBin,
+      COSPLAY_AGY_BIN: agyBin,
+    },
+    { prependPath: [binDir] },
+  );
 
   expect((await runCli(["init"], { env })).exitCode).toBe(0);
   expect((await runCli(["profile", "create", "coding"], { env })).exitCode).toBe(0);
@@ -135,7 +122,7 @@ async function setupWorkspace() {
 
 function normalizeSessionPaths(args: readonly string[]): string[] {
   return args.map((arg) =>
-    arg.replace(/\/sessions\/[^/]+\/runtime\//, "/sessions/<session>/runtime/"),
+    arg.replace(/([\\/])sessions\1[^\\/]+\1runtime\1/g, "$1sessions$1<session>$1runtime$1"),
   );
 }
 
@@ -193,11 +180,13 @@ describe("cosplay as CLI", () => {
   test("rejects non-harness tokens after '--' so arbitrary binaries never run", async () => {
     const fx = await setupWorkspace();
     const canary = join(fx.root, "canary.txt");
-    const evilBin = join(fx.root, "evil-bin");
-    await writeFile(evilBin, `#!/bin/sh\ntouch ${JSON.stringify(canary)}\n`, "utf8");
-    await chmod(evilBin, 0o755);
+    const evilShim = await createExecutableShim({
+      dir: fx.root,
+      name: "evil-bin",
+      scriptContent: `import { writeFileSync } from "node:fs"; writeFileSync(${JSON.stringify(canary)}, "pwned", "utf8");`,
+    });
 
-    for (const token of ["bash", "/bin/sh", evilBin, "fake-unknown"]) {
+    for (const token of ["bash", "/bin/sh", "cmd.exe", evilShim.executablePath, "fake-unknown"]) {
       const res = await runCli(["as", "coding", "-w", "allsight", "--", token, "-c", "id"], {
         env: fx.env,
       });

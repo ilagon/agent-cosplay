@@ -1,3 +1,4 @@
+import type { Stats } from "node:fs";
 import {
   chmod,
   copyFile,
@@ -9,25 +10,30 @@ import {
   stat,
   writeFile,
 } from "node:fs/promises";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { parse as parseYaml } from "yaml";
 import {
   getEnvValue,
+  isWindowsPlatform,
   normalizePathForComparison,
   pathsEqual,
   resolveHomeDir,
 } from "../config/platform.ts";
+import { isHardlinkedFileStat } from "../runtime/compiler.ts";
 import { resolveExecutable, runCapturedProcess } from "../runtime/process.ts";
-import type {
-  AmbientSource,
-  Capabilities,
-  Diagnostic,
-  DryRunValidationContext,
-  HarnessAdapter,
-  HarnessInstallation,
-  LaunchContext,
-  LaunchSpec,
+import {
+  buildPlatformVerification,
+  type AmbientSource,
+  type Capabilities,
+  type Diagnostic,
+  type DryRunValidationContext,
+  type HarnessAdapter,
+  type HarnessInstallation,
+  type LaunchContext,
+  type LaunchSpec,
 } from "./adapter.ts";
+
+export const AGY_VERIFIED_PLATFORMS: readonly NodeJS.Platform[] = ["darwin"];
 import { isPathStrictlyInside, scanSkillEntries } from "../skills/validate.ts";
 import type { EnvMap, SessionManifest } from "../types.ts";
 
@@ -229,6 +235,22 @@ function extractFrontmatterName(content: string): string | undefined {
   return undefined;
 }
 
+export interface AgyAmbientFs {
+  readonly readdir: (targetPath: string) => Promise<string[]>;
+  readonly stat: (targetPath: string) => Promise<Stats>;
+  readonly readFile: (targetPath: string, encoding: BufferEncoding) => Promise<string>;
+}
+
+export interface AntigravityAdapterOptions {
+  readonly ambientFs?: Partial<AgyAmbientFs>;
+}
+
+const DEFAULT_AMBIENT_FS: AgyAmbientFs = {
+  readdir: (targetPath) => readdir(targetPath),
+  stat: (targetPath) => stat(targetPath),
+  readFile: (targetPath, encoding) => readFile(targetPath, encoding),
+};
+
 function isBenignMissingError(err: unknown): boolean {
   const code = (err as NodeJS.ErrnoException).code;
   return code === "ENOENT" || code === "ENOTDIR" || code === "ELOOP";
@@ -236,11 +258,12 @@ function isBenignMissingError(err: unknown): boolean {
 
 async function scanSkillDirectories(
   rootDir: string,
-  options: { failOnReadError?: boolean } = {},
+  options: { failOnReadError?: boolean; fs?: AgyAmbientFs } = {},
 ): Promise<{ readonly entries: readonly DiscoveredSkillEntry[]; readonly readError?: string }> {
+  const fsApi = options.fs ?? DEFAULT_AMBIENT_FS;
   let names: string[];
   try {
-    names = await readdir(rootDir);
+    names = await fsApi.readdir(rootDir);
   } catch (err) {
     if (isBenignMissingError(err)) {
       return { entries: [] };
@@ -262,7 +285,7 @@ async function scanSkillDirectories(
     const entryDir = join(rootDir, name);
     let entryStat;
     try {
-      entryStat = await stat(entryDir);
+      entryStat = await fsApi.stat(entryDir);
     } catch (err) {
       if (isBenignMissingError(err)) {
         continue;
@@ -280,7 +303,7 @@ async function scanSkillDirectories(
     const skillMdPath = join(entryDir, "SKILL.md");
     let skillMdStat;
     try {
-      skillMdStat = await stat(skillMdPath);
+      skillMdStat = await fsApi.stat(skillMdPath);
     } catch (err) {
       if (isBenignMissingError(err)) {
         continue;
@@ -297,7 +320,7 @@ async function scanSkillDirectories(
 
     let frontmatterName: string | undefined;
     try {
-      const raw = await readFile(skillMdPath, "utf8");
+      const raw = await fsApi.readFile(skillMdPath, "utf8");
       frontmatterName = extractFrontmatterName(raw);
     } catch (err) {
       if (!isBenignMissingError(err) && options.failOnReadError) {
@@ -319,11 +342,12 @@ async function scanSkillDirectories(
 
 async function scanPluginDirectories(
   rootDir: string,
-  options: { failOnReadError?: boolean } = {},
+  options: { failOnReadError?: boolean; fs?: AgyAmbientFs } = {},
 ): Promise<{ readonly entries: readonly string[]; readonly readError?: string }> {
+  const fsApi = options.fs ?? DEFAULT_AMBIENT_FS;
   let names: string[];
   try {
-    names = await readdir(rootDir);
+    names = await fsApi.readdir(rootDir);
   } catch (err) {
     if (isBenignMissingError(err)) {
       return { entries: [] };
@@ -344,7 +368,7 @@ async function scanPluginDirectories(
     }
     const pluginPath = join(rootDir, name);
     try {
-      const st = await stat(pluginPath);
+      const st = await fsApi.stat(pluginPath);
       if (st.isDirectory()) {
         plugins.push(name);
       }
@@ -365,11 +389,12 @@ async function scanPluginDirectories(
 
 async function scanModularRules(
   rootDir: string,
-  options: { failOnReadError?: boolean } = {},
+  options: { failOnReadError?: boolean; fs?: AgyAmbientFs } = {},
 ): Promise<{ readonly entries: readonly string[]; readonly readError?: string }> {
+  const fsApi = options.fs ?? DEFAULT_AMBIENT_FS;
   let names: string[];
   try {
-    names = await readdir(rootDir);
+    names = await fsApi.readdir(rootDir);
   } catch (err) {
     if (isBenignMissingError(err)) {
       return { entries: [] };
@@ -390,7 +415,7 @@ async function scanModularRules(
     }
     const rulePath = join(rootDir, name);
     try {
-      const st = await stat(rulePath);
+      const st = await fsApi.stat(rulePath);
       if (st.isFile()) {
         rules.push(name);
       }
@@ -447,7 +472,7 @@ async function discoverProjectSkillRoots(
   const startDir = resolve(projectRealPath);
   const gitRoot = await findGitRoot(startDir);
   const homeReal = await resolveSafeRealPath(homeDir);
-  const homeAgentsSkillsReal = resolve(homeReal, ".agents", "skills");
+  const homeAgentsSkillsReal = await resolveSafeRealPath(join(homeReal, ".agents", "skills"));
 
   const ancestorDirs: string[] = [];
   if (gitRoot !== null) {
@@ -495,10 +520,13 @@ type GlobalRuleScanResult =
   | { readonly state: "non-empty"; readonly bytes: number }
   | { readonly state: "unreadable"; readonly detail: string };
 
-async function scanGlobalStandaloneRule(filePath: string): Promise<GlobalRuleScanResult> {
+async function scanGlobalStandaloneRule(
+  filePath: string,
+  fsApi: AgyAmbientFs = DEFAULT_AMBIENT_FS,
+): Promise<GlobalRuleScanResult> {
   let st;
   try {
-    st = await stat(filePath);
+    st = await fsApi.stat(filePath);
   } catch (err) {
     const code = (err as NodeJS.ErrnoException).code;
     if (code === "ENOENT" || code === "ENOTDIR") {
@@ -513,7 +541,7 @@ async function scanGlobalStandaloneRule(filePath: string): Promise<GlobalRuleSca
   }
 
   try {
-    const content = await readFile(filePath, "utf8");
+    const content = await fsApi.readFile(filePath, "utf8");
     const trimmedLength = Buffer.byteLength(content.trim(), "utf8");
     if (trimmedLength === 0) {
       return { state: "empty" };
@@ -528,14 +556,15 @@ async function scanGlobalStandaloneRule(filePath: string): Promise<GlobalRuleSca
 async function scanUnmanagedConfigFile(
   filePath: string,
   topLevelKey: "hooks" | "mcpServers",
+  fsApi: AgyAmbientFs = DEFAULT_AMBIENT_FS,
 ): Promise<{ readonly present: boolean; readonly entries?: readonly string[] }> {
   let content: string;
   try {
-    const st = await stat(filePath);
+    const st = await fsApi.stat(filePath);
     if (!st.isFile()) {
       return { present: false };
     }
-    content = await readFile(filePath, "utf8");
+    content = await fsApi.readFile(filePath, "utf8");
   } catch {
     return { present: false };
   }
@@ -570,6 +599,7 @@ interface AmbientScanBundle {
 async function performAmbientScan(
   env: EnvMap,
   projectRealPath?: string,
+  fsApi: AgyAmbientFs = DEFAULT_AMBIENT_FS,
 ): Promise<AmbientScanBundle> {
   const homeDir = resolveHomeDir(env);
   const sources: AmbientSource[] = [];
@@ -592,7 +622,7 @@ async function performAmbientScan(
   ] as const;
 
   for (const dirSpec of blockingSkillDirs) {
-    const scanned = await scanSkillDirectories(dirSpec.path, { failOnReadError: true });
+    const scanned = await scanSkillDirectories(dirSpec.path, { failOnReadError: true, fs: fsApi });
     if (scanned.readError !== undefined) {
       const remediation = `Fix permissions on ${dirSpec.path} so Cosplay can verify strict isolation before launching.`;
       sources.push({
@@ -641,7 +671,7 @@ async function performAmbientScan(
   ] as const;
 
   for (const rulePath of globalRuleFiles) {
-    const ruleScan = await scanGlobalStandaloneRule(rulePath);
+    const ruleScan = await scanGlobalStandaloneRule(rulePath, fsApi);
     if (ruleScan.state === "non-empty") {
       const remediation = `Move shared instructions into ~/.cosplay/AGENTS.md (or a profile AGENTS.md), then empty or remove ${rulePath}.`;
       sources.push({
@@ -694,7 +724,7 @@ async function performAmbientScan(
   };
 
   const agentsSkillsDir = join(homeDir, ".agents", "skills");
-  const agentsSkills = await scanSkillDirectories(agentsSkillsDir, { failOnReadError: true });
+  const agentsSkills = await scanSkillDirectories(agentsSkillsDir, { failOnReadError: true, fs: fsApi });
   if (agentsSkills.readError !== undefined) {
     recordUnreadableSuppressible("unmanaged-skills", agentsSkillsDir, agentsSkills.readError);
   } else if (agentsSkills.entries.length > 0) {
@@ -708,7 +738,7 @@ async function performAmbientScan(
   }
 
   const configSkillsDir = join(homeDir, ".gemini", "config", "skills");
-  const configSkills = await scanSkillDirectories(configSkillsDir, { failOnReadError: true });
+  const configSkills = await scanSkillDirectories(configSkillsDir, { failOnReadError: true, fs: fsApi });
   if (configSkills.readError !== undefined) {
     recordUnreadableSuppressible("unmanaged-skills", configSkillsDir, configSkills.readError);
   } else if (configSkills.entries.length > 0) {
@@ -722,7 +752,7 @@ async function performAmbientScan(
   }
 
   const pluginsDir = join(homeDir, ".gemini", "config", "plugins");
-  const pluginsScan = await scanPluginDirectories(pluginsDir, { failOnReadError: true });
+  const pluginsScan = await scanPluginDirectories(pluginsDir, { failOnReadError: true, fs: fsApi });
   if (pluginsScan.readError !== undefined) {
     recordUnreadableSuppressible("global-plugins", pluginsDir, pluginsScan.readError);
   } else if (pluginsScan.entries.length > 0) {
@@ -736,7 +766,7 @@ async function performAmbientScan(
   }
 
   const rulesDir = join(homeDir, ".gemini", "config", "rules");
-  const modularRulesScan = await scanModularRules(rulesDir, { failOnReadError: true });
+  const modularRulesScan = await scanModularRules(rulesDir, { failOnReadError: true, fs: fsApi });
   if (modularRulesScan.readError !== undefined) {
     recordUnreadableSuppressible("global-modular-rules", rulesDir, modularRulesScan.readError);
   } else if (modularRulesScan.entries.length > 0) {
@@ -756,7 +786,7 @@ async function performAmbientScan(
   ] as const;
 
   for (const builtinDir of bundledSkillDirs) {
-    const bundled = await scanSkillDirectories(builtinDir);
+    const bundled = await scanSkillDirectories(builtinDir, { fs: fsApi });
     if (bundled.entries.length > 0) {
       sources.push({
         category: "bundled-skills",
@@ -771,7 +801,7 @@ async function performAmbientScan(
   if (projectRealPath) {
     const projectSkillRoots = await discoverProjectSkillRoots(projectRealPath, homeDir);
     for (const root of projectSkillRoots) {
-      const projSkills = await scanSkillDirectories(root);
+      const projSkills = await scanSkillDirectories(root, { fs: fsApi });
       if (projSkills.entries.length > 0) {
         sources.push({
           category: "project-skills",
@@ -786,7 +816,7 @@ async function performAmbientScan(
 
   // 5. Unmanaged (non-blocking, out of v0.1 scope) global hooks & MCP
   const hooksFile = join(homeDir, ".gemini", "config", "hooks.json");
-  const hooksScan = await scanUnmanagedConfigFile(hooksFile, "hooks");
+  const hooksScan = await scanUnmanagedConfigFile(hooksFile, "hooks", fsApi);
   if (hooksScan.present) {
     sources.push({
       category: "global-hooks",
@@ -803,7 +833,7 @@ async function performAmbientScan(
   }
 
   const mcpFile = join(homeDir, ".gemini", "config", "mcp_config.json");
-  const mcpScan = await scanUnmanagedConfigFile(mcpFile, "mcpServers");
+  const mcpScan = await scanUnmanagedConfigFile(mcpFile, "mcpServers", fsApi);
   if (mcpScan.present) {
     sources.push({
       category: "global-mcp",
@@ -840,9 +870,11 @@ async function copySkillDirectly(sourceDir: string, destDir: string): Promise<vo
     } else {
       await mkdir(dirname(destPath), { recursive: true });
       await copyFile(entry.absPath, destPath);
-      await chmod(destPath, entry.executable ? 0o755 : 0o644);
+      if (!isWindowsPlatform()) {
+        await chmod(destPath, entry.executable ? 0o755 : 0o644);
+      }
       const [srcStat, dstStat] = await Promise.all([lstat(entry.absPath), lstat(destPath)]);
-      if (dstStat.ino === srcStat.ino || dstStat.nlink !== 1) {
+      if (isHardlinkedFileStat(srcStat, dstStat)) {
         throw new Error(
           `Materialized agy skill file "${destPath}" appears hardlinked to "${entry.absPath}"; aborting.`,
         );
@@ -854,6 +886,7 @@ async function copySkillDirectly(sourceDir: string, destDir: string): Promise<vo
 async function computeExcludedSkillNames(
   context: LaunchContext,
   homeDir: string,
+  fsApi: AgyAmbientFs = DEFAULT_AMBIENT_FS,
 ): Promise<readonly string[]> {
   const unmanagedDirs = [
     join(homeDir, ".agents", "skills"),
@@ -862,7 +895,7 @@ async function computeExcludedSkillNames(
 
   const unmanagedCandidates = new Set<string>();
   for (const dir of unmanagedDirs) {
-    const scanned = await scanSkillDirectories(dir, { failOnReadError: true });
+    const scanned = await scanSkillDirectories(dir, { failOnReadError: true, fs: fsApi });
     if (scanned.readError !== undefined) {
       throw new Error(
         `Strict mode blocked: cannot inspect ambient skill directory ${dir} (${scanned.readError}).`,
@@ -884,7 +917,7 @@ async function computeExcludedSkillNames(
 
   const projectSkillRoots = await discoverProjectSkillRoots(context.projectRealPath, homeDir);
   for (const root of projectSkillRoots) {
-    const scanned = await scanSkillDirectories(root);
+    const scanned = await scanSkillDirectories(root, { fs: fsApi });
     for (const entry of scanned.entries) {
       protectedLower.add(entry.dirName.toLowerCase());
       if (entry.frontmatterName !== undefined) {
@@ -902,6 +935,14 @@ export class AntigravityAdapter implements HarnessAdapter {
   readonly id = "agy";
   readonly displayName = "Antigravity CLI";
   readonly version = "0.1.0";
+  private readonly ambientFs: AgyAmbientFs;
+
+  constructor(options: AntigravityAdapterOptions = {}) {
+    this.ambientFs = {
+      ...DEFAULT_AMBIENT_FS,
+      ...options.ambientFs,
+    };
+  }
 
   async detect(env: EnvMap = process.env): Promise<HarnessInstallation | null> {
     const executable = await resolveAgyExecutable(env);
@@ -922,13 +963,15 @@ export class AntigravityAdapter implements HarnessAdapter {
   async capabilities(_installation: HarnessInstallation, _env?: EnvMap): Promise<Capabilities> {
     return {
       strictIsolation: true,
+      verifiedPlatforms: AGY_VERIFIED_PLATFORMS,
+      platformVerification: buildPlatformVerification(this.id, AGY_VERIFIED_PLATFORMS),
       notes:
         "Conditional Go (fail-closed): isolates via --add-dir with .agents/{skills,plugins,rules}.json; blocks launch if ~/.gemini/skills, ~/.gemini/antigravity-cli/skills, or non-empty global AGENTS.md/GEMINI.md exist.",
     };
   }
 
   async inspectAmbient(env: EnvMap, projectRealPath?: string): Promise<AmbientSource[]> {
-    const { sources } = await performAmbientScan(env, projectRealPath);
+    const { sources } = await performAmbientScan(env, projectRealPath, this.ambientFs);
     return [...sources];
   }
 
@@ -944,7 +987,11 @@ export class AntigravityAdapter implements HarnessAdapter {
       });
     }
 
-    const ambient = await performAmbientScan(context.env, context.projectRealPath);
+    const ambient = await performAmbientScan(
+      context.env,
+      context.projectRealPath,
+      this.ambientFs,
+    );
     diagnostics.push(...ambient.diagnostics);
 
     diagnostics.push(...validateReservedFlags(context.nativeArgs));
@@ -998,16 +1045,22 @@ export class AntigravityAdapter implements HarnessAdapter {
       await copySkillDirectly(skill.path, destSkillDir);
     }
 
-    const excludedSkills = await computeExcludedSkillNames(context, homeDir);
+    const excludedSkills = await computeExcludedSkillNames(context, homeDir, this.ambientFs);
     const pluginsDir = join(homeDir, ".gemini", "config", "plugins");
-    const pluginsScan = await scanPluginDirectories(pluginsDir, { failOnReadError: true });
+    const pluginsScan = await scanPluginDirectories(pluginsDir, {
+      failOnReadError: true,
+      fs: this.ambientFs,
+    });
     if (pluginsScan.readError !== undefined) {
       throw new Error(
         `Strict mode blocked: cannot inspect plugins directory ${pluginsDir} (${pluginsScan.readError}).`,
       );
     }
     const rulesDir = join(homeDir, ".gemini", "config", "rules");
-    const rulesScan = await scanModularRules(rulesDir, { failOnReadError: true });
+    const rulesScan = await scanModularRules(rulesDir, {
+      failOnReadError: true,
+      fs: this.ambientFs,
+    });
     if (rulesScan.readError !== undefined) {
       throw new Error(
         `Strict mode blocked: cannot inspect rules directory ${rulesDir} (${rulesScan.readError}).`,

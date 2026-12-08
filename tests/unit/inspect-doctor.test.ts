@@ -26,6 +26,12 @@ import {
   listHarnessAdapters,
 } from "../../src/harnesses/registry.ts";
 import { resolveCosplayPaths } from "../../src/config/paths.ts";
+import { formatDoctorHuman } from "../../src/commands/doctor.ts";
+import { formatHarnessList, inspectHarnessAdapter } from "../../src/commands/harness.ts";
+import { formatInspectHuman } from "../../src/commands/inspect.ts";
+import { AntigravityAdapter } from "../../src/harnesses/agy.ts";
+import { ClaudeCodeAdapter } from "../../src/harnesses/claude.ts";
+import { FakeHarnessAdapter } from "../../src/harnesses/fake.ts";
 import { addProject } from "../../src/projects/registry.ts";
 import { runDoctor } from "../../src/runtime/doctor.ts";
 import { inspectSession } from "../../src/runtime/inspect.ts";
@@ -974,5 +980,213 @@ describe("additional inspect & doctor edge cases", () => {
     expect(codes.has("DEFAULT_HARNESS_UNKNOWN")).toBe(true);
     expect(codes.has("PROJECTS_CONFIG_INVALID")).toBe(true);
     expect(codes.has("LOCKFILE_INVALID")).toBe(true);
+  });
+});
+
+describe("per-OS empirical verification status and unverified-OS warnings", () => {
+  test("claude and agy adapters report macOS verified (Windows & Linux unverified) while fake is verified on all OSes", async () => {
+    const claude = new ClaudeCodeAdapter();
+    const agy = new AntigravityAdapter();
+    const fake = new FakeHarnessAdapter();
+
+    const claudeCaps = await claude.capabilities({
+      id: "claude",
+      executable: "/bin/claude",
+      version: "2.1.337",
+    });
+    const agyCaps = await agy.capabilities({
+      id: "agy",
+      executable: "/bin/agy",
+      version: "1.5.25",
+    });
+    const fakeCaps = await fake.capabilities({
+      id: "fake",
+      executable: process.execPath,
+      version: "0.1.0",
+    });
+
+    expect(claudeCaps.strictIsolation).toBe(true);
+    expect(claudeCaps.verifiedPlatforms).toEqual(["darwin"]);
+    expect(claudeCaps.platformVerification?.platform).toBe(process.platform);
+    expect(claudeCaps.platformVerification?.status).toBe(
+      process.platform === "darwin" ? "verified" : "unverified",
+    );
+
+    expect(agyCaps.strictIsolation).toBe(true);
+    expect(agyCaps.verifiedPlatforms).toEqual(["darwin"]);
+    expect(agyCaps.platformVerification?.platform).toBe(process.platform);
+    expect(agyCaps.platformVerification?.status).toBe(
+      process.platform === "darwin" ? "verified" : "unverified",
+    );
+
+    expect(fakeCaps.strictIsolation).toBe(true);
+    expect(fakeCaps.verifiedPlatforms).toContain("darwin");
+    expect(fakeCaps.verifiedPlatforms).toContain("linux");
+    expect(fakeCaps.verifiedPlatforms).toContain("win32");
+    expect(fakeCaps.platformVerification?.status).toBe("verified");
+  });
+
+  test("harness list, inspect, and doctor emit unverified on <os> warnings on unverified OSes without blocking launch, and stay quiet on verified OSes", async () => {
+    const root = await makeTempDir();
+    const homeDir = join(root, "home");
+    const dataDir = join(root, "data");
+    const projectDir = join(root, "proj");
+
+    await mkdir(join(homeDir, ".cosplay", "profiles", "coding"), { recursive: true });
+    await mkdir(dataDir, { recursive: true });
+    await mkdir(projectDir, { recursive: true });
+
+    await writeFile(
+      join(homeDir, ".cosplay", "cosplay.yaml"),
+      "schema_version: 1\ndefault_profile: coding\ndefault_harness: claude\nskills: []\n",
+      "utf8",
+    );
+    await writeFile(
+      join(homeDir, ".cosplay", "profiles", "coding", "profile.yaml"),
+      "schema_version: 1\nname: coding\nskills: []\n",
+      "utf8",
+    );
+
+    const env: EnvMap = {
+      HOME: homeDir,
+      USERPROFILE: homeDir,
+      COSPLAY_DATA_DIR: dataDir,
+    };
+
+    const macOnlyAdapter = makeStubAdapter({
+      id: "claude",
+      displayName: "Claude Code",
+      capabilities: {
+        strictIsolation: true,
+        verifiedPlatforms: ["darwin"],
+        notes: "Strict isolation via --setting-sources project,local.",
+      },
+    });
+
+    // 1. harness list: verified on darwin, unverified on linux & win32
+    const listedDarwin = await inspectHarnessAdapter(macOnlyAdapter, env, { platform: "darwin" });
+    expect(listedDarwin.platformVerification?.status).toBe("verified");
+    expect(listedDarwin.warning).toBeNull();
+    expect(formatHarnessList([listedDarwin])).not.toContain("unverified on");
+
+    const listedLinux = await inspectHarnessAdapter(macOnlyAdapter, env, { platform: "linux" });
+    expect(listedLinux.platformVerification?.status).toBe("unverified");
+    expect(listedLinux.platformVerification?.platform).toBe("linux");
+    expect(listedLinux.warning).toContain("unverified on Linux");
+    expect(formatHarnessList([listedLinux])).toContain("unverified on Linux");
+
+    const listedWin = await inspectHarnessAdapter(macOnlyAdapter, env, { platform: "win32" });
+    expect(listedWin.platformVerification?.status).toBe("unverified");
+    expect(listedWin.platformVerification?.platform).toBe("win32");
+    expect(listedWin.warning).toContain("unverified on Windows");
+    expect(formatHarnessList([listedWin])).toContain("unverified on Windows");
+
+    // 2. inspect: verified on darwin, warning-only (readyToLaunch=true) on linux & win32
+    const inspectDarwin = await inspectSession({
+      projectPath: projectDir,
+      env,
+      platform: "darwin",
+      getAdapter: () => macOnlyAdapter,
+    });
+    expect(inspectDarwin.readyToLaunch).toBe(true);
+    expect(inspectDarwin.harness.isolationStatus).toBe("supported");
+    expect(inspectDarwin.harness.platformVerification?.status).toBe("verified");
+    expect(
+      inspectDarwin.diagnostics.some((d) => d.code === "HARNESS_PLATFORM_UNVERIFIED"),
+    ).toBe(false);
+    expect(formatInspectHuman(inspectDarwin)).not.toContain("unverified on");
+
+    for (const [platform, label] of [
+      ["linux", "Linux"],
+      ["win32", "Windows"],
+    ] as const) {
+      const inspectUnverified = await inspectSession({
+        projectPath: projectDir,
+        env,
+        platform,
+        getAdapter: () => macOnlyAdapter,
+      });
+      expect(inspectUnverified.readyToLaunch).toBe(true);
+      expect(inspectUnverified.harness.isolationStatus).toBe("supported");
+      expect(inspectUnverified.harness.platformVerification?.status).toBe("unverified");
+      expect(inspectUnverified.harness.platformVerification?.platform).toBe(platform);
+      const warnDiag = inspectUnverified.diagnostics.find(
+        (d) => d.code === "HARNESS_PLATFORM_UNVERIFIED",
+      );
+      expect(warnDiag?.severity).toBe("warning");
+      expect(warnDiag?.message).toContain(`unverified on ${label}`);
+      const human = formatInspectHuman(inspectUnverified);
+      expect(human).toContain(`unverified on ${label}`);
+      expect(human).toContain("Status: ready to launch");
+    }
+
+    // 3. inspect on unverified OS STILL fails closed on blocking ambient sources
+    const blockingAdapter = makeStubAdapter({
+      id: "claude",
+      displayName: "Claude Code",
+      capabilities: { strictIsolation: true, verifiedPlatforms: ["darwin"] },
+      ambientSources: [
+        {
+          category: "orca-hook-plugin",
+          path: join(root, "leaky"),
+          status: "blocking",
+          detail: "Plugin contains skills/",
+        },
+      ],
+    });
+    const inspectBlocked = await inspectSession({
+      projectPath: projectDir,
+      env,
+      platform: "linux",
+      getAdapter: () => blockingAdapter,
+    });
+    expect(inspectBlocked.readyToLaunch).toBe(false);
+    expect(
+      inspectBlocked.diagnostics.some(
+        (d) => d.code === "HARNESS_PLATFORM_UNVERIFIED" && d.severity === "warning",
+      ),
+    ).toBe(true);
+    expect(
+      inspectBlocked.diagnostics.some(
+        (d) => d.code === "AMBIENT_SOURCE_BLOCKING" && d.severity === "error",
+      ),
+    ).toBe(true);
+
+    // 4. doctor: verified on darwin (0 platform warnings), warning-only (ok=true, exitCode=0) on linux & win32
+    const doctorDarwin = await runDoctor({
+      env,
+      adapters: [macOnlyAdapter],
+      platform: "darwin",
+    });
+    expect(doctorDarwin.ok).toBe(true);
+    expect(doctorDarwin.exitCode).toBe(0);
+    expect(doctorDarwin.harnesses[0]?.platformVerification?.status).toBe("verified");
+    expect(
+      doctorDarwin.diagnostics.some((d) => d.code === "HARNESS_PLATFORM_UNVERIFIED"),
+    ).toBe(false);
+    expect(formatDoctorHuman(doctorDarwin)).not.toContain("unverified on");
+
+    for (const [platform, label] of [
+      ["linux", "Linux"],
+      ["win32", "Windows"],
+    ] as const) {
+      const doctorUnverified = await runDoctor({
+        env,
+        adapters: [macOnlyAdapter],
+        platform,
+      });
+      expect(doctorUnverified.ok).toBe(true);
+      expect(doctorUnverified.exitCode).toBe(0);
+      expect(doctorUnverified.harnesses[0]?.platformVerification?.status).toBe("unverified");
+      const warnDiag = doctorUnverified.diagnostics.find(
+        (d) => d.code === "HARNESS_PLATFORM_UNVERIFIED",
+      );
+      expect(warnDiag?.severity).toBe("warning");
+      expect(warnDiag?.scope).toBe("harnesses");
+      expect(warnDiag?.subject).toBe("claude");
+      expect(warnDiag?.message).toContain(`unverified on ${label}`);
+      const human = formatDoctorHuman(doctorUnverified);
+      expect(human).toContain(`unverified on ${label}`);
+    }
   });
 });

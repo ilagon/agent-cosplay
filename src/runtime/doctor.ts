@@ -9,12 +9,15 @@ import {
   redactValue,
   type RedactedEnvSummary,
 } from "../diagnostics/redaction.ts";
-import type {
-  AmbientSource,
-  Capabilities,
-  Diagnostic,
-  HarnessAdapter,
-  HarnessInstallation,
+import {
+  formatPlatformDisplayName,
+  resolvePlatformVerification,
+  type AmbientSource,
+  type Capabilities,
+  type Diagnostic,
+  type HarnessAdapter,
+  type HarnessInstallation,
+  type PlatformVerification,
 } from "../harnesses/adapter.ts";
 import { getSupportedHarnessIds, listHarnessAdapters } from "../harnesses/registry.ts";
 import { loadProjectsConfig, type ProjectsConfig } from "../projects/registry.ts";
@@ -75,6 +78,7 @@ export interface DoctorHarnessCheck {
   readonly installation: HarnessInstallation | null;
   readonly capabilities: Capabilities | null;
   readonly isolationStatus: IsolationStatus;
+  readonly platformVerification: PlatformVerification | null;
   readonly ambientSources: readonly AmbientSource[];
 }
 
@@ -116,6 +120,7 @@ export interface DoctorResult {
 
 export interface RunDoctorOptions {
   readonly env?: EnvMap;
+  readonly platform?: NodeJS.Platform;
   readonly adapters?: readonly HarnessAdapter[];
   readonly includeFake?: boolean;
 }
@@ -393,6 +398,7 @@ function checkSkillReferencesAgainstLock(
 
 export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorResult> {
   const env = options.env ?? process.env;
+  const platform = options.platform ?? process.platform;
   const paths = resolveCosplayPaths(env);
   const adapters =
     options.adapters ?? listHarnessAdapters({ includeFake: options.includeFake ?? false });
@@ -855,6 +861,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
       }
 
       const isolationStatus = classifyIsolationStatus(installation, capabilities);
+      const platformVerification = resolvePlatformVerification(adapter.id, capabilities, platform);
       if (isolationStatus === "unsupported" || isolationStatus === "unverified") {
         const isDefault = configuredDefaultHarnesses.has(adapter.id);
         const notesSuffix = capabilities?.notes ? `: ${capabilities.notes}` : "";
@@ -870,6 +877,18 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
           remediation: isDefault
             ? `Configured as a default harness, but strict launches will be blocked. Switch default_harness to a verified harness.`
             : `Strict launches are blocked for "${adapter.id}". See docs/harness-compatibility.md.`,
+        });
+      } else if (platformVerification?.status === "unverified") {
+        const osLabel = formatPlatformDisplayName(platformVerification.platform);
+        diagnostics.push({
+          scope: "harnesses",
+          subject: adapter.id,
+          severity: "warning",
+          code: "HARNESS_PLATFORM_UNVERIFIED",
+          message:
+            platformVerification.warning ??
+            `Strict isolation for "${adapter.id}" is unverified on ${osLabel}.`,
+          remediation: `Strict isolation checks remain active, but live "${adapter.id}" behavior on ${osLabel} has not yet been empirically verified. See docs/harness-compatibility.md.`,
         });
       }
 
@@ -920,6 +939,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
         installation,
         capabilities,
         isolationStatus,
+        platformVerification,
         ambientSources,
       });
     } else {
@@ -942,6 +962,7 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
         installation: null,
         capabilities: null,
         isolationStatus: "unavailable",
+        platformVerification: null,
         ambientSources: [],
       });
     }

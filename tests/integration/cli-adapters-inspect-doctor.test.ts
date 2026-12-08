@@ -1,43 +1,31 @@
 import { afterEach, describe, expect, test } from "bun:test";
-import { chmod, lstat, mkdir, mkdtemp, readdir, realpath, rm, writeFile } from "node:fs/promises";
-import { tmpdir } from "node:os";
-import { join, relative, resolve } from "node:path";
+import { lstat, mkdir, readdir, realpath, rm, writeFile } from "node:fs/promises";
+import { join, relative } from "node:path";
+import { pathsEqual } from "../../src/config/platform.ts";
+import { formatPlatformDisplayName } from "../../src/harnesses/adapter.ts";
+import {
+  buildIsolatedEnv,
+  cleanupTempDirs,
+  createExecutableShim,
+  makeTempDirWithCleanup,
+  runCliSubprocess,
+} from "../helpers/process.ts";
 
-const CLI_ENTRY = resolve(import.meta.dir, "../../src/cli/index.ts");
 const tempDirs: string[] = [];
 
 async function makeTempDir(prefix = "cosplay-adapters-inspect-doctor-"): Promise<string> {
-  const dir = await mkdtemp(join(tmpdir(), prefix));
-  tempDirs.push(dir);
-  return dir;
+  return makeTempDirWithCleanup(tempDirs, prefix);
 }
 
 afterEach(async () => {
-  while (tempDirs.length > 0) {
-    const dir = tempDirs.pop();
-    if (dir) {
-      await rm(dir, { recursive: true, force: true });
-    }
-  }
+  await cleanupTempDirs(tempDirs);
 });
 
 async function runCli(
   args: string[],
   options: { cwd?: string; env?: Record<string, string | undefined> } = {},
 ) {
-  const proc = Bun.spawn([process.execPath, CLI_ENTRY, ...args], {
-    cwd: options.cwd,
-    env: options.env,
-    stdin: "ignore",
-    stdout: "pipe",
-    stderr: "pipe",
-  });
-  const [stdout, stderr, exitCode] = await Promise.all([
-    new Response(proc.stdout).text(),
-    new Response(proc.stderr).text(),
-    proc.exited,
-  ]);
-  return { stdout, stderr, exitCode };
+  return runCliSubprocess(args, options);
 }
 
 async function createFakeVersionShim(
@@ -45,21 +33,20 @@ async function createFakeVersionShim(
   binaryName: "claude" | "agy",
   versionOutput: string,
 ): Promise<string> {
-  await mkdir(binDir, { recursive: true });
-  const shimPath = join(binDir, binaryName);
-  const script = [
-    `#!${process.execPath}`,
-    "const args = process.argv.slice(2);",
-    'if (args.length === 1 && args[0] === "--version") {',
-    `  process.stdout.write(${JSON.stringify(`${versionOutput}\n`)});`,
-    "  process.exit(0);",
-    "}",
-    "process.exit(0);",
-    "",
-  ].join("\n");
-  await writeFile(shimPath, script, "utf8");
-  await chmod(shimPath, 0o755);
-  return shimPath;
+  const shim = await createExecutableShim({
+    dir: binDir,
+    name: binaryName,
+    scriptContent: [
+      "const args = process.argv.slice(2);",
+      'if (args.length === 1 && args[0] === "--version") {',
+      `  process.stdout.write(${JSON.stringify(`${versionOutput}\n`)});`,
+      "  process.exit(0);",
+      "}",
+      "process.exit(0);",
+      "",
+    ].join("\n"),
+  });
+  return shim.executablePath;
 }
 
 async function createSkillDir(baseDir: string, name: string): Promise<string> {
@@ -123,14 +110,15 @@ async function setupWorkspace() {
   const secretGemini = "AIzaSyCrossTicketSecretKey991122";
   const secretGithub = "ghp_crossTicketSecretToken1234567890";
 
-  const env: Record<string, string | undefined> = {
+  const env = buildIsolatedEnv({
     PATH: binDir,
     HOME: homeDir,
+    USERPROFILE: homeDir,
     XDG_DATA_HOME: xdgDataHome,
     ANTHROPIC_API_KEY: secretAnthropic,
     GEMINI_API_KEY: secretGemini,
     GITHUB_TOKEN: secretGithub,
-  };
+  });
 
   expect((await runCli(["init"], { env })).exitCode).toBe(0);
   expect((await runCli(["profile", "create", "coding"], { env })).exitCode).toBe(0);
@@ -178,30 +166,48 @@ describe("cross-ticket integration: claude + agy adapters with harness list, ins
       version: string | null;
       executable: string | null;
       strictIsolation: boolean;
+      platformVerification: { platform: string; status: string; warning?: string } | null;
+      warning: string | null;
       notes: string | null;
     }>;
 
+    const expectedVerified = process.platform === "darwin";
+    const osLabel = formatPlatformDisplayName();
+
     expect(installed.map((h) => h.id)).toEqual(["claude", "agy"]);
-    expect(installed.find((h) => h.id === "claude")).toEqual({
-      id: "claude",
-      displayName: "Claude Code",
-      adapterVersion: "0.1.0",
-      installed: true,
-      version: "2.1.337",
-      executable: ws.claudeShim,
-      strictIsolation: true,
-      notes: expect.any(String),
-    });
-    expect(installed.find((h) => h.id === "agy")).toEqual({
-      id: "agy",
-      displayName: "Antigravity CLI",
-      adapterVersion: "0.1.0",
-      installed: true,
-      version: "1.5.25",
-      executable: ws.agyShim,
-      strictIsolation: true,
-      notes: expect.any(String),
-    });
+    const claudeItem = installed.find((h) => h.id === "claude");
+    expect(claudeItem).toBeDefined();
+    expect(claudeItem?.displayName).toBe("Claude Code");
+    expect(claudeItem?.adapterVersion).toBe("0.1.0");
+    expect(claudeItem?.installed).toBe(true);
+    expect(claudeItem?.version).toBe("2.1.337");
+    expect(pathsEqual(claudeItem!.executable!, ws.claudeShim)).toBe(true);
+    expect(claudeItem?.strictIsolation).toBe(true);
+    expect(claudeItem?.platformVerification?.status).toBe(
+      expectedVerified ? "verified" : "unverified",
+    );
+    expect(claudeItem?.notes).toEqual(expect.any(String));
+
+    const agyItem = installed.find((h) => h.id === "agy");
+    expect(agyItem).toBeDefined();
+    expect(agyItem?.displayName).toBe("Antigravity CLI");
+    expect(agyItem?.adapterVersion).toBe("0.1.0");
+    expect(agyItem?.installed).toBe(true);
+    expect(agyItem?.version).toBe("1.5.25");
+    expect(pathsEqual(agyItem!.executable!, ws.agyShim)).toBe(true);
+    expect(agyItem?.strictIsolation).toBe(true);
+    expect(agyItem?.platformVerification?.status).toBe(
+      expectedVerified ? "verified" : "unverified",
+    );
+    expect(agyItem?.notes).toEqual(expect.any(String));
+
+    if (!expectedVerified) {
+      expect(claudeItem?.warning).toContain(`unverified on ${osLabel}`);
+      expect(agyItem?.warning).toContain(`unverified on ${osLabel}`);
+    } else {
+      expect(claudeItem?.warning).toBeNull();
+      expect(agyItem?.warning).toBeNull();
+    }
 
     const emptyBin = join(ws.root, "empty-bin");
     await mkdir(emptyBin, { recursive: true });
@@ -251,6 +257,17 @@ describe("cross-ticket integration: claude + agy adapters with harness list, ins
     expect(claudeJson.harness.isolationStatus).toBe("supported");
     expect(claudeJson.ambientSources.length).toBeGreaterThan(0);
     expect(claudeJson.nativeArgs).toEqual(["--model", "sonnet", "--api-key", "[REDACTED]"]);
+    if (process.platform !== "darwin") {
+      expect(claudeJson.harness.platformVerification.status).toBe("unverified");
+      expect(
+        claudeJson.diagnostics.some(
+          (d: { code: string; severity: string; message: string }) =>
+            d.code === "HARNESS_PLATFORM_UNVERIFIED" &&
+            d.severity === "warning" &&
+            d.message.includes(`unverified on ${formatPlatformDisplayName()}`),
+        ),
+      ).toBe(true);
+    }
 
     // 2. Reserved flag diagnostic with -H claude
     const claudeReservedRes = await runCli(
@@ -367,6 +384,29 @@ describe("cross-ticket integration: claude + agy adapters with harness list, ins
           s.status === "suppressed" && s.entries?.includes("ambient-suppressible"),
       ),
     ).toBe(true);
+    if (process.platform !== "darwin") {
+      const osLabel = formatPlatformDisplayName();
+      expect(claudeCheck.platformVerification.status).toBe("unverified");
+      expect(agyCheck.platformVerification.status).toBe("unverified");
+      expect(
+        healthy.diagnostics.some(
+          (d: { code: string; severity: string; subject?: string; message: string }) =>
+            d.code === "HARNESS_PLATFORM_UNVERIFIED" &&
+            d.severity === "warning" &&
+            d.subject === "claude" &&
+            d.message.includes(`unverified on ${osLabel}`),
+        ),
+      ).toBe(true);
+      expect(
+        healthy.diagnostics.some(
+          (d: { code: string; severity: string; subject?: string; message: string }) =>
+            d.code === "HARNESS_PLATFORM_UNVERIFIED" &&
+            d.severity === "warning" &&
+            d.subject === "agy" &&
+            d.message.includes(`unverified on ${osLabel}`),
+        ),
+      ).toBe(true);
+    }
 
     // 2. Introduce a blocking ambient source for agy (~/.gemini/skills) -> nonzero exit code
     const blockingAgySkillDir = await createSkillDir(
