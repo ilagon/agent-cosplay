@@ -10,7 +10,7 @@ import {
   type RedactedEnvSummary,
 } from "../diagnostics/redaction.ts";
 import {
-  formatPlatformDisplayName,
+  buildPlatformUnverifiedDiagnostic,
   resolvePlatformVerification,
   type AmbientSource,
   type Capabilities,
@@ -879,16 +879,10 @@ export async function runDoctor(options: RunDoctorOptions = {}): Promise<DoctorR
             : `Strict launches are blocked for "${adapter.id}". See docs/harness-compatibility.md.`,
         });
       } else if (platformVerification?.status === "unverified") {
-        const osLabel = formatPlatformDisplayName(platformVerification.platform);
         diagnostics.push({
           scope: "harnesses",
           subject: adapter.id,
-          severity: "warning",
-          code: "HARNESS_PLATFORM_UNVERIFIED",
-          message:
-            platformVerification.warning ??
-            `Strict isolation for "${adapter.id}" is unverified on ${osLabel}.`,
-          remediation: `Strict isolation checks remain active, but live "${adapter.id}" behavior on ${osLabel} has not yet been empirically verified. See docs/harness-compatibility.md.`,
+          ...buildPlatformUnverifiedDiagnostic(adapter.id, platformVerification),
         });
       }
 

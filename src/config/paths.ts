@@ -3,6 +3,7 @@ import type { EnvMap } from "../types.ts";
 import {
   getEnvValue,
   getPathModule,
+  isPlatformAbsolutePath,
   isWindowsPlatform,
   resolveHomeDir,
 } from "./platform.ts";
@@ -44,12 +45,12 @@ export function resolveCosplayPaths(
     dataDir = pathMod.resolve(expandUserPath(rawDataDir, resolvedHomeDir, platform));
   } else {
     const xdgDataHome = getEnvValue(env, "XDG_DATA_HOME", platform)?.trim();
-    if (xdgDataHome && pathMod.isAbsolute(xdgDataHome)) {
+    if (xdgDataHome && isPlatformAbsolutePath(xdgDataHome, platform)) {
       dataDir = pathMod.join(xdgDataHome, "cosplay");
     } else if (isWindowsPlatform(platform)) {
       const localAppData = getEnvValue(env, "LOCALAPPDATA", platform)?.trim();
       const dataRoot =
-        localAppData && pathMod.isAbsolute(localAppData)
+        localAppData && isPlatformAbsolutePath(localAppData, platform)
           ? localAppData
           : pathMod.join(resolvedHomeDir, "AppData", "Local");
       dataDir = pathMod.join(dataRoot, "cosplay");

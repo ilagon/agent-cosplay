@@ -1,8 +1,9 @@
 import { spawn } from "node:child_process";
-import { chmod, mkdir, mkdtemp, readdir, rm, symlink, writeFile } from "node:fs/promises";
+import { chmod, mkdir, mkdtemp, symlink, writeFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { delimiter, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { removeDirectoryWithRetry } from "../../src/config/atomic.ts";
 
 const HELPERS_DIR = resolve(fileURLToPath(new URL(".", import.meta.url)));
 export const REPO_ROOT = resolve(HELPERS_DIR, "../..");
@@ -139,40 +140,11 @@ export async function makeTempDirWithCleanup(
   return dir;
 }
 
-async function makeTreeWritable(rootDir: string): Promise<void> {
-  let entries;
-  try {
-    entries = await readdir(rootDir, { withFileTypes: true });
-  } catch {
-    return;
-  }
-  for (const entry of entries) {
-    const fullPath = join(rootDir, entry.name);
-    if (entry.isDirectory()) {
-      await chmod(fullPath, 0o777).catch(() => {});
-      await makeTreeWritable(fullPath);
-    } else if (!entry.isSymbolicLink()) {
-      await chmod(fullPath, 0o666).catch(() => {});
-    }
-  }
-  await chmod(rootDir, 0o777).catch(() => {});
-}
-
 export async function cleanupTempDirs(bucket: string[]): Promise<void> {
   while (bucket.length > 0) {
     const dir = bucket.pop();
     if (dir) {
-      try {
-        await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-      } catch (err) {
-        const code = (err as NodeJS.ErrnoException).code;
-        if (process.platform === "win32" && (code === "EPERM" || code === "EACCES")) {
-          await makeTreeWritable(dir);
-          await rm(dir, { recursive: true, force: true, maxRetries: 5, retryDelay: 50 });
-        } else {
-          throw err;
-        }
-      }
+      await removeDirectoryWithRetry(dir, { maxRetries: 5, retryDelay: 50 });
     }
   }
 }

@@ -1,20 +1,17 @@
 import {
-  chmod,
-  copyFile,
   lstat,
   mkdir,
   readdir,
   readFile,
   stat,
 } from "node:fs/promises";
-import { delimiter, dirname, join, resolve } from "node:path";
+import { delimiter, join, resolve } from "node:path";
 import { atomicWriteFile } from "../config/atomic.ts";
-import { getEnvValue, isWindowsPlatform, resolveHomeDir } from "../config/platform.ts";
-import { isHardlinkedFileStat } from "../runtime/compiler.ts";
+import { getEnvValue, resolveHomeDir } from "../config/platform.ts";
+import { copySkillDirectoryWithoutHardlinks } from "../runtime/compiler.ts";
 import { resolveExecutable, runCapturedProcess } from "../runtime/process.ts";
-import { isPathStrictlyInside, scanSkillEntries } from "../skills/validate.ts";
+import { isPathStrictlyInside } from "../skills/validate.ts";
 import {
-  buildPlatformVerification,
   type AmbientSource,
   type Capabilities,
   type Diagnostic,
@@ -326,41 +323,6 @@ async function readUserStatusLine(settingsPath: string): Promise<Record<string, 
   return undefined;
 }
 
-async function copyDirectoryWithoutHardlinks(
-  srcDir: string,
-  destDir: string,
-): Promise<void> {
-  const { entries } = await scanSkillEntries(srcDir);
-  const destRoot = resolve(destDir);
-  await mkdir(destRoot, { recursive: true });
-
-  for (const entry of entries) {
-    const destEntry = resolve(destRoot, ...entry.relPath.split("/"));
-    if (!isPathStrictlyInside(destRoot, destEntry)) {
-      throw new Error(
-        `Unsafe skill path "${entry.relPath}" escaped destination directory "${destRoot}".`,
-      );
-    }
-
-    if (entry.kind === "dir") {
-      await mkdir(destEntry, { recursive: true });
-    } else {
-      await mkdir(dirname(destEntry), { recursive: true });
-      await copyFile(entry.absPath, destEntry);
-      if (!isWindowsPlatform()) {
-        await chmod(destEntry, entry.executable ? 0o755 : 0o644);
-      }
-
-      const [srcInfo, destInfo] = await Promise.all([lstat(entry.absPath), lstat(destEntry)]);
-      if (isHardlinkedFileStat(srcInfo, destInfo)) {
-        throw new Error(
-          `Materialized plugin skill file "${destEntry}" appears hardlinked to "${entry.absPath}"; aborting.`,
-        );
-      }
-    }
-  }
-}
-
 async function inspectUserSettingsSummary(
   settingsPath: string,
 ): Promise<{ exists: boolean; hasStatusLine: boolean; parseError: boolean }> {
@@ -539,7 +501,6 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
     return {
       strictIsolation: true,
       verifiedPlatforms: CLAUDE_VERIFIED_PLATFORMS,
-      platformVerification: buildPlatformVerification(this.id, CLAUDE_VERIFIED_PLATFORMS),
       notes:
         "Strict isolation via --setting-sources project,local, compiled --plugin-dir, --append-system-prompt-file, and --settings (autoMemoryEnabled: false). Shared native auth; no $HOME or config mutation.",
     };
@@ -796,7 +757,7 @@ export class ClaudeCodeAdapter implements HarnessAdapter {
             `Unsafe visible skill name "${skill.visibleName}" escaped plugin skills directory.`,
           );
         }
-        await copyDirectoryWithoutHardlinks(skill.path, destSkillDir);
+        await copySkillDirectoryWithoutHardlinks(skill.path, destSkillDir);
       }
     }
 

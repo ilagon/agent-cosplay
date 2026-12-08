@@ -5,7 +5,12 @@ import {
   resolveRelativeToFile,
   type CosplayPaths,
 } from "../config/paths.ts";
-import { isUncPath, isWindowsDrivePath, pathsEqual } from "../config/platform.ts";
+import {
+  isUncPath,
+  isWindowsDrivePath,
+  isWindowsPlatform,
+  pathsEqual,
+} from "../config/platform.ts";
 import {
   validateDirectoryRealPath,
   type ProjectEntry,
@@ -43,6 +48,7 @@ export interface ResolveProjectTargetInput {
   readonly callerCwd: string;
   readonly paths: CosplayPaths;
   readonly projectsConfig: ProjectsConfig;
+  readonly platform?: NodeJS.Platform;
 }
 
 export interface ResolvedProjectTarget {
@@ -88,6 +94,10 @@ export async function resolveProjectTarget(
   input: ResolveProjectTargetInput,
 ): Promise<ResolvedProjectTarget> {
   const { target, callerCwd, paths, projectsConfig } = input;
+  const platform = input.platform ?? process.platform;
+  const isWin = isWindowsPlatform(platform);
+  const localExample = isWin ? `.\\${target}` : `./${target}`;
+  const absoluteExample = isWin ? "C:\\path\\to\\project" : "/path/to/project";
 
   if (target.trim().length === 0) {
     throw new Error("Project target must not be empty.");
@@ -128,7 +138,7 @@ export async function resolveProjectTarget(
 
       if (localRealPath === null || !pathsEqual(localRealPath, aliasRealPath)) {
         throw new Error(
-          `Ambiguous target "${target}": matches both registered project alias "${target}" (${aliasRealPath}) and local path "${localCandidate}". Use "./${target}" for the local path, or pass the explicit path "${aliasRealPath}".`,
+          `Ambiguous target "${target}": matches both registered project alias "${target}" (${aliasRealPath}) and local path "${localCandidate}". Use "${localExample}" for the local path, or pass the explicit path "${aliasRealPath}".`,
         );
       }
     }
@@ -143,12 +153,12 @@ export async function resolveProjectTarget(
 
   if (localInfo !== null) {
     throw new Error(
-      `Ambiguous target "${target}": not a registered project alias, but a local path exists at "${localCandidate}". Use "./${target}" to launch the local path explicitly, or register it with "cosplay project add ./${target} --name ${target}".`,
+      `Ambiguous target "${target}": not a registered project alias, but a local path exists at "${localCandidate}". Use "${localExample}" to launch the local path explicitly, or register it with "cosplay project add ${localExample} --name ${target}".`,
     );
   }
 
   throw new Error(
-    `Unknown project alias "${target}". Register it with "cosplay project add <path> --name ${target}" or pass an explicit path (e.g. "./${target}", "/path/to/project").`,
+    `Unknown project alias "${target}". Register it with "cosplay project add <path> --name ${target}" or pass an explicit path (e.g. "${localExample}", "${absoluteExample}").`,
   );
 }
 

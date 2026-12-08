@@ -1,6 +1,6 @@
 import type { Command } from "commander";
 import { redactText } from "../diagnostics/redaction.ts";
-import { formatPlatformDisplayName } from "../harnesses/adapter.ts";
+import { formatPlatformUnverifiedSuffix } from "../harnesses/adapter.ts";
 import { inspectSession, type InspectSessionResult } from "../runtime/inspect.ts";
 
 function shortHash(value: string): string {
@@ -37,10 +37,7 @@ export function formatInspectHuman(result: InspectSessionResult): string {
   } else {
     lines.push("  installed: not found");
   }
-  const unverifiedSuffix =
-    result.harness.platformVerification?.status === "unverified"
-      ? ` (unverified on ${formatPlatformDisplayName(result.harness.platformVerification.platform)})`
-      : "";
+  const unverifiedSuffix = formatPlatformUnverifiedSuffix(result.harness.platformVerification);
   const isoNotes = result.harness.capabilities?.notes
     ? ` — ${result.harness.capabilities.notes}`
     : "";

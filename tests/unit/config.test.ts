@@ -182,6 +182,49 @@ describe("resolveCosplayPaths", () => {
     expect(cosplayDataDirWins.dataDir).toBe("C:\\Users\\Alice\\custom-data");
     expect(cosplayDataDirWins.configDir).toBe("C:\\Users\\Alice\\custom-cfg");
   });
+
+  test("Windows: ignores Git Bash/MSYS POSIX and drive-relative XDG_DATA_HOME, accepting only drive-letter or UNC roots", () => {
+    const baseEnv = {
+      USERPROFILE: "C:\\Users\\Alice",
+      LOCALAPPDATA: "C:\\Users\\Alice\\AppData\\Local",
+    };
+
+    for (const nonRooted of [
+      "/c/Users/Alice/.local/share",
+      "/home/alice/.local/share",
+      "\\Users\\Alice\\xdg",
+      "C:relative\\xdg",
+      "\\\\server",
+    ]) {
+      const paths = resolveCosplayPaths(
+        { ...baseEnv, XDG_DATA_HOME: nonRooted },
+        undefined,
+        "win32",
+      );
+      expect(paths.dataDir).toBe("C:\\Users\\Alice\\AppData\\Local\\cosplay");
+    }
+
+    const forwardSlashDrive = resolveCosplayPaths(
+      { ...baseEnv, XDG_DATA_HOME: "D:/xdg-data" },
+      undefined,
+      "win32",
+    );
+    expect(forwardSlashDrive.dataDir).toBe("D:\\xdg-data\\cosplay");
+
+    const uncXdg = resolveCosplayPaths(
+      { ...baseEnv, XDG_DATA_HOME: "\\\\fileserver\\share\\xdg" },
+      undefined,
+      "win32",
+    );
+    expect(uncXdg.dataDir).toBe("\\\\fileserver\\share\\xdg\\cosplay");
+
+    const nonRootedLocalAppData = resolveCosplayPaths(
+      { USERPROFILE: "C:\\Users\\Alice", LOCALAPPDATA: "/c/Users/Alice/AppData/Local" },
+      undefined,
+      "win32",
+    );
+    expect(nonRootedLocalAppData.dataDir).toBe("C:\\Users\\Alice\\AppData\\Local\\cosplay");
+  });
 });
 
 describe("expandUserPath", () => {

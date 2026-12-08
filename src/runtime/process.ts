@@ -318,38 +318,9 @@ export interface InteractiveProcessOutcome {
 }
 
 export function resolveProcessOutcome(input: ProcessOutcomeInput): InteractiveProcessOutcome {
-  const platform = input.platform ?? process.platform;
+  const isWin = isWindowsPlatform(input.platform ?? process.platform);
 
-  if (isWindowsPlatform(platform)) {
-    if (input.exitCode !== null) {
-      if (input.interruptedSignal !== null && input.exitCode !== 0) {
-        return {
-          exitCode: input.exitCode,
-          status: "interrupted",
-          signal: input.interruptedSignal,
-        };
-      }
-      return {
-        exitCode: input.exitCode,
-        status: input.exitCode === 0 ? "completed" : "failed",
-      };
-    }
-
-    const effectiveSignal = input.interruptedSignal ?? input.childSignal ?? undefined;
-    if (effectiveSignal !== undefined) {
-      return {
-        exitCode: 1,
-        status: "interrupted",
-        signal: effectiveSignal,
-      };
-    }
-    return {
-      exitCode: 1,
-      status: "failed",
-    };
-  }
-
-  if (input.childSignal !== null) {
+  if (!isWin && input.childSignal !== null) {
     return {
       exitCode: signalToExitCode(input.childSignal),
       status: "interrupted",
@@ -371,11 +342,14 @@ export function resolveProcessOutcome(input: ProcessOutcomeInput): InteractivePr
     };
   }
 
-  if (input.interruptedSignal !== null) {
+  const effectiveSignal = isWin
+    ? (input.interruptedSignal ?? input.childSignal)
+    : input.interruptedSignal;
+  if (effectiveSignal !== null) {
     return {
-      exitCode: signalToExitCode(input.interruptedSignal),
+      exitCode: isWin ? 1 : signalToExitCode(effectiveSignal),
       status: "interrupted",
-      signal: input.interruptedSignal,
+      signal: effectiveSignal,
     };
   }
 

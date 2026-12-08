@@ -16,6 +16,7 @@ import {
 import { tmpdir } from "node:os";
 import { delimiter, dirname, join, resolve } from "node:path";
 import { fileURLToPath } from "node:url";
+import { isDirectRun } from "./script-utils.mjs";
 
 const SCRIPTS_DIR = dirname(fileURLToPath(import.meta.url));
 export const REPO_ROOT = resolve(SCRIPTS_DIR, "..");
@@ -506,18 +507,6 @@ export function runNodeDistributionSmoke() {
   }
 }
 
-function isDirectRun() {
-  const entry = process.argv[1];
-  if (!entry) {
-    return false;
-  }
-  try {
-    return realpathSync(entry) === realpathSync(fileURLToPath(import.meta.url));
-  } catch {
-    return resolve(entry) === resolve(fileURLToPath(import.meta.url));
-  }
-}
-
-if (isDirectRun()) {
+if (isDirectRun(import.meta.url)) {
   runNodeDistributionSmoke();
 }

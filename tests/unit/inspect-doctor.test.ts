@@ -1011,8 +1011,8 @@ describe("per-OS empirical verification status and unverified-OS warnings", () =
 
     expect(claudeCaps.strictIsolation).toBe(true);
     expect(claudeCaps.verifiedPlatforms).toEqual(["darwin", "win32"]);
-    expect(claudeCaps.platformVerification?.platform).toBe(process.platform);
-    expect(claudeCaps.platformVerification?.status).toBe(
+    expect(resolvePlatformVerification("claude", claudeCaps)?.platform).toBe(process.platform);
+    expect(resolvePlatformVerification("claude", claudeCaps)?.status).toBe(
       expectedCurrentVerified ? "verified" : "unverified",
     );
     expect(resolvePlatformVerification("claude", claudeCaps, "darwin")?.status).toBe("verified");
@@ -1024,8 +1024,8 @@ describe("per-OS empirical verification status and unverified-OS warnings", () =
 
     expect(agyCaps.strictIsolation).toBe(true);
     expect(agyCaps.verifiedPlatforms).toEqual(["darwin", "win32"]);
-    expect(agyCaps.platformVerification?.platform).toBe(process.platform);
-    expect(agyCaps.platformVerification?.status).toBe(
+    expect(resolvePlatformVerification("agy", agyCaps)?.platform).toBe(process.platform);
+    expect(resolvePlatformVerification("agy", agyCaps)?.status).toBe(
       expectedCurrentVerified ? "verified" : "unverified",
     );
     expect(resolvePlatformVerification("agy", agyCaps, "darwin")?.status).toBe("verified");
@@ -1039,7 +1039,7 @@ describe("per-OS empirical verification status and unverified-OS warnings", () =
     expect(fakeCaps.verifiedPlatforms).toContain("darwin");
     expect(fakeCaps.verifiedPlatforms).toContain("linux");
     expect(fakeCaps.verifiedPlatforms).toContain("win32");
-    expect(fakeCaps.platformVerification?.status).toBe("verified");
+    expect(resolvePlatformVerification("fake", fakeCaps)?.status).toBe("verified");
   });
 
   test("harness list, inspect, and doctor emit unverified on <os> warnings on unverified OSes without blocking launch, and stay quiet on verified OSes", async () => {
